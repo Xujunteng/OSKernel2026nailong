@@ -88,6 +88,32 @@ impl PageTable {
         pte.private_flags(prot);
     }
 
+    /// Populate a prepared range one leaf table at a time. Preflight
+    /// guarantees the tables exist even for inaccessible private leaves.
+    pub(in crate::mm) fn map_private_zeros(
+        &mut self,
+        mut first: VirtPageNum,
+        end: VirtPageNum,
+        prot: u8,
+        mut prefault: bool,
+    ) {
+        let mut zero = PageTableEntry::new(zero_ppn(), PTEFlags::empty());
+        zero.private_flags(prot);
+        while first < end {
+            let frame = self.leaf_frame(first).expect("prepared private range");
+            let index = first.indexes()[2];
+            let count = (512 - index).min(end.0 - first.0);
+            for pte in &mut frame.get_pte_array()[index..index + count] {
+                assert_eq!(pte.bits, 0, "private mapping replaces a live PTE");
+                *pte = zero;
+                if prefault {
+                    prefault = pte.resolve_private_store();
+                }
+            }
+            first.0 += count;
+        }
+    }
+
     pub(in crate::mm) fn protect_private(&mut self, vpn: VirtPageNum, prot: u8) -> bool {
         if let Some(pte) = self.find_pte(vpn)
             && pte.bits & PRIVATE != 0
@@ -162,6 +188,26 @@ impl PageTable {
         self.release_private_range(vpn, VirtPageNum(vpn.0 + 1));
     }
 
+    /// Discard private contents without changing the logical protection.
+    /// Walk each leaf table once, including a non-present PROT_NONE leaf
+    /// that still owns a frame. The next write must go through COW again.
+    pub(in crate::mm) fn discard_private_range(&mut self, first: VirtPageNum, end: VirtPageNum) {
+        self.private_chunks(first, end, |_, leaves| {
+            for pte in leaves {
+                if pte.bits & PRIVATE == 0 || pte.ppn() == zero_ppn() {
+                    continue;
+                }
+                let frame = pte.ppn();
+                let mut flags = pte.flags();
+                flags.remove(PTEFlags::W | PTEFlags::A | PTEFlags::D);
+                let rights = pte.bits & PRIVATE_WRITABLE;
+                *pte = PageTableEntry::new(zero_ppn(), flags);
+                pte.bits |= rights;
+                release_private(frame);
+            }
+        });
+    }
+
     pub(in crate::mm) fn release_private_range(&mut self, first: VirtPageNum, end: VirtPageNum) {
         self.private_chunks(first, end, |_, leaves| {
             for pte in leaves {
@@ -218,6 +264,15 @@ impl PageTable {
             pte.bits & PRIVATE_WRITABLE != PRIVATE_WRITABLE
                 || pte.writable()
                 || pte.resolve_private_store()
+        })
+    }
+
+    // Only a present, originally writable private zero leaf can be
+    // materialized under the temporary supervisor root. Actual COW copies,
+    // executable pages, file faults and permission failures take a full trap.
+    pub(in crate::mm) fn resolve_zero_store(&self, vpn: VirtPageNum) -> bool {
+        self.find_pte(vpn).is_some_and(|pte| {
+            pte.ppn() == zero_ppn() && !pte.executable() && pte.resolve_private_store()
         })
     }
 

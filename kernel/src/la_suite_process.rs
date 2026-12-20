@@ -84,6 +84,333 @@ fn socket_buffer(ptr: usize, len: usize, write: bool) -> bool {
     true
 }
 
+#[inline]
+fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    resident(ptr, len, write).or_else(|| suite_vm::resident_slice(ptr, len, write))
+}
+
+// Read and write permissions are independent. Keep both after each has
+// been checked for the same translation in the current batch.
+type InlineTlb = [(usize, *mut u8, u8); 8];
+
+#[inline]
+fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> Option<*mut u8> {
+    let offset = ptr & (PAGE_SIZE - 1);
+    if len == 0 || len > PAGE_SIZE - offset {
+        return None;
+    }
+    let va_page = ptr & !(PAGE_SIZE - 1);
+    let slot = (va_page >> 12) & 7;
+    let entry = tlb[slot];
+    if entry.0 == va_page && entry.2 & (1 << u8::from(write)) != 0 {
+        // SAFETY: `offset + len <= PAGE_SIZE`, cached within this single-hart non-VM batch.
+        return Some(unsafe { entry.1.add(offset) });
+    }
+    resident_cached_fill(ptr, len, offset, va_page, slot, write, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn resident_cached_fill(
+    ptr: usize,
+    len: usize,
+    offset: usize,
+    va_page: usize,
+    slot: usize,
+    write: bool,
+    tlb: &mut InlineTlb,
+) -> Option<*mut u8> {
+    let raw_ptr = resident_any(ptr, len, write)?;
+    // SAFETY: `raw_ptr` is `offset` bytes inside its resident physical page.
+    let phys_page = unsafe { raw_ptr.sub(offset) };
+    let entry = &mut tlb[slot];
+    if entry.0 != va_page || entry.1 != phys_page {
+        *entry = (va_page, phys_page, 0);
+    }
+    entry.2 |= 1 << u8::from(write);
+    Some(raw_ptr)
+}
+
+fn push_resident_slices(
+    mut base: usize,
+    mut rem: usize,
+    write: bool,
+    tlb: &mut InlineTlb,
+    slices: &mut [(*mut u8, usize)],
+    count: &mut usize,
+) -> bool {
+    while rem > 0 {
+        if *count >= slices.len() {
+            return false;
+        }
+        let step = rem.min(PAGE_SIZE - (base & (PAGE_SIZE - 1)));
+        let Some(raw_ptr) = resident_cached(base, step, write, tlb) else {
+            return false;
+        };
+        slices[*count] = (raw_ptr, step);
+        *count += 1;
+        base = match base.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+        rem -= step;
+    }
+    true
+}
+
+#[inline]
+fn sync_la_seek_hint(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &crate::vfs::FastRamFd,
+    ctx: &mut Context,
+) {
+    if let Some((fd, ptr)) = files.fast_ram_offset_ptr(fast_fd) {
+        if ctx.seek_fd != fd {
+            ctx.seek_fd = fd;
+            ctx.seek_off_ptr = ptr as usize;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_rw_slow(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    call: usize,
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    write: bool,
+    off: Option<i64>,
+    fsize_limit: usize,
+    ticks: u64,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    const MAX_INLINE_SLICES: usize = 16;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    if !push_resident_slices(ptr, len, !write, inline_tlb, &mut slices, &mut count) {
+        return None;
+    }
+    // A single resident slice already tried the scalar RAM operation.
+    if count > 1 {
+        // SAFETY: every slice was validated resident with required permission.
+        let res = unsafe {
+            files.fast_ram_vector_raw(
+                fast_fd,
+                fd,
+                &slices[..count],
+                write,
+                off,
+                fsize_limit,
+                || super::vfs_realtime_at(ticks),
+            )
+        };
+        sync_la_seek_hint(files, fast_fd, ctx);
+        match res {
+            Ok(Some(n)) => return Some(n),
+            Err(e) => return Some(e as usize),
+            Ok(None) => {}
+        }
+    }
+    if !matches!(call, 63 | 64) || !files.resident_device_fd(fd, len, write) {
+        return None;
+    }
+    if !write {
+        for &(dst, n) in &slices[..count] {
+            // SAFETY: all destinations passed writable resident checks above.
+            unsafe { crate::vfs::fast_zero_bytes(dst, n) };
+        }
+    }
+    Some(len)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_iov(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    call: usize,
+    fsize_limit: usize,
+) -> Option<usize> {
+    const MAX_INLINE_IOV: usize = 8;
+    const MAX_INLINE_SLICES: usize = 16;
+    let [fd, ptr, vectors] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
+    if vectors == 0 || vectors > MAX_INLINE_IOV {
+        return None;
+    }
+    let write = matches!(call, 66 | 70);
+    let off = (call >= 69).then_some(ctx.regs[7] as i64);
+    let iov_bytes = vectors * 16;
+    let mut iov_buf = [0u8; MAX_INLINE_IOV * 16];
+    if let Some(iov_ptr) = resident_cached(ptr, iov_bytes, false, inline_tlb) {
+        // SAFETY: validated readable iovec array in one resident page.
+        unsafe { core::ptr::copy_nonoverlapping(iov_ptr, iov_buf.as_mut_ptr(), iov_bytes) };
+    } else {
+        let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
+        let mut iov_count = 0usize;
+        if !push_resident_slices(
+            ptr,
+            iov_bytes,
+            false,
+            inline_tlb,
+            &mut iov_slices,
+            &mut iov_count,
+        ) {
+            return None;
+        }
+        let mut copied = 0usize;
+        for &(src, step) in &iov_slices[..iov_count] {
+            // SAFETY: validated readable resident slices totaling `iov_bytes`.
+            unsafe { core::ptr::copy_nonoverlapping(src, iov_buf.as_mut_ptr().add(copied), step) };
+            copied += step;
+        }
+    }
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    for i in 0..vectors {
+        let entry = &iov_buf[i * 16..(i + 1) * 16];
+        let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+        let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+        if part > isize::MAX as usize {
+            return Some(-22isize as usize);
+        }
+        if part != 0
+            && !push_resident_slices(base, part, !write, inline_tlb, &mut slices, &mut count)
+        {
+            return None;
+        }
+    }
+    let ticks = ctx.trap_ticks();
+    // SAFETY: every slice was validated resident with required permission.
+    let res = unsafe {
+        files.fast_ram_vector_raw(
+            fast_fd,
+            fd,
+            &slices[..count],
+            write,
+            off,
+            fsize_limit,
+            || super::vfs_realtime_at(ticks),
+        )
+    };
+    sync_la_seek_hint(files, fast_fd, ctx);
+    match res {
+        Ok(Some(n)) => Some(n),
+        Err(e) => Some(e as usize),
+        Ok(None) => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_other(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    task_id: ProcessIdentity,
+    tgid: usize,
+    hz: u64,
+    private_actions: bool,
+    signals: &mut Signals,
+    actions: &mut [Actions; LIMIT],
+    group: usize,
+) -> Option<usize> {
+    match ctx.regs[11] {
+        172 => Some(tgid),
+        173 => Some(task_id.parent_pid),
+        178 => Some(task_id.pid),
+        72 => select::resident_ready(files, &ctx.regs[4..10]),
+        134 if private_actions => {
+            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+            let [_, new, old, ..] = args;
+            if new != 0 {
+                resident(new, 24, false)?;
+            }
+            if old != 0 {
+                resident(old, 24, true)?;
+            }
+            Some(signals.sigaction(
+                // Only group leaders own dispositions. Worker slots may exceed LIMIT.
+                actions.get_mut(group)?,
+                args,
+                |ptr, bytes| {
+                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
+                    // SAFETY: validated readable resident slice.
+                    unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len()) };
+                    Ok(())
+                },
+                |ptr, bytes| {
+                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
+                    // SAFETY: validated writable resident slice.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+                    Ok(())
+                },
+            ) as usize)
+        }
+        291 => {
+            // SAFETY: validated 1-byte readable resident slice.
+            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
+                return None;
+            }
+            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
+            let bytes = files.resident_statx(ctx.regs[4], ctx.regs[6], ctx.regs[7])?;
+            // SAFETY: validated 256-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
+            Some(0)
+        }
+        79 if ctx.regs[7] == 0x1000 => {
+            // SAFETY: validated 1-byte readable resident slice.
+            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
+                return None;
+            }
+            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        80 => {
+            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        82 | 83 => match files.fast_ram_sync(fast_fd, ctx.regs[4]) {
+            Ok(Some(v)) => Some(v),
+            Err(e) => Some(e as usize),
+            Ok(None) => None,
+        },
+        169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
+            resident(ctx.regs[4], 16, true)?;
+            Some(crate::linux_time_abi::gettimeofday(
+                [ctx.regs[4], 0, 0],
+                crate::la::rtc::unix_nanoseconds,
+                UserMemory::store,
+            ) as usize)
+        }
+        113 => {
+            let out = resident_cached(ctx.regs[5], 16, true, inline_tlb)?;
+            let ns = clock::sample(ctx.regs[4] as i32, hz)?;
+            // SAFETY: validated 16-byte writable resident slice.
+            unsafe { out.cast::<[u8; 16]>().write_unaligned(clock::timespec(ns)) };
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -392,6 +719,7 @@ struct Tasks<'a> {
     idle_latency: idle::IdleLatency,
     dispatch_timer: timer::DispatchTimer,
     process_end: usize,
+    thread_start: usize,
     thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
@@ -503,6 +831,7 @@ impl<'a> Tasks<'a> {
             idle_latency: idle::IdleLatency::new(hz),
             dispatch_timer: timer::DispatchTimer::default(),
             process_end: 1,
+            thread_start: LIMIT,
             thread_end: LIMIT,
             process_cpu,
             real_timers: alloc::vec::Vec::new(),
@@ -682,7 +1011,7 @@ impl<'a> Tasks<'a> {
                 self.slots[owner].id.parent_pid,
                 self.used_slots().filter(|&i| self.runnable(i)).map(|i| {
                     let t = &self.slots[i];
-                    (t.id.parent_pid, t.scheduling.priority != 0, i < LIMIT)
+                    (t.id.parent_pid, t.scheduling.priority != 0, t.group == i)
                 }),
             );
         }
@@ -694,18 +1023,28 @@ impl<'a> Tasks<'a> {
     // must not set the cost of every later timer scan. Keep stopped tasks,
     // zombies and borrowed worker slots until they are actually free.
     fn trim_free_slots(&mut self) {
-        while self.process_end > 1 && self.slots[self.process_end - 1].state == State::Free {
+        while self.process_end > 1
+            && !self.slots[self.process_end - 1].is_process(self.process_end - 1)
+        {
             self.process_end -= 1;
+        }
+        while self.thread_start < LIMIT {
+            let slot = &self.slots[self.thread_start];
+            if slot.state != State::Free && slot.group != self.thread_start {
+                break;
+            }
+            self.thread_start += 1;
         }
         while self.thread_end > LIMIT && self.slots[self.thread_end - 1].state == State::Free {
             self.thread_end -= 1;
         }
     }
 
-    // Process and worker slots are separate. Avoid traversing the reserved
-    // slots between them when computing timer deadlines and runnable tasks.
+    // Leaders grow from zero. Workers fill the dedicated range, then
+    // borrow slots just below LIMIT. Preserve ascending order and visit
+    // each slot once even after a hole changes hands between the two.
     fn used_slots(&self) -> impl Iterator<Item = usize> + use<> {
-        (0..self.process_end).chain(LIMIT..self.thread_end)
+        (0..self.process_end).chain(self.thread_start.max(self.process_end)..self.thread_end)
     }
 
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
@@ -812,28 +1151,15 @@ impl<'a> Tasks<'a> {
         })
     }
 
-    fn next_sleep(&self) -> Option<u64> {
-        self.used_slots()
-            .filter_map(|slot| match self.slots[slot].state {
-                State::Sleeping(deadline)
-                | State::LeaseWait { deadline, .. }
-                | State::SignalWait { deadline, .. } => Some(deadline),
-                State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } => {
-                    Some(deadline.ticks)
-                }
-                // With no alarm armed the caller still waits for a signal,
-                // up to the outer suite deadline.
-                State::SignalSuspend { .. } => Some(u64::MAX),
-                _ => None,
-            })
-            .min()
+    fn next_deadline(&self, sleep: Option<u64>) -> Option<u64> {
+        sleep.into_iter().chain(self.next_alarm()).min()
     }
 
-    fn next_deadline(&self) -> Option<u64> {
-        self.next_sleep().into_iter().chain(self.next_alarm()).min()
-    }
-
-    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
+    // A wake check already examines every sleeper. Keep the earliest
+    // remaining deadline from this pass, after refreshing wall-clock waits.
+    // Recompute on every pass; no cached state survives a user dispatch.
+    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
+        let mut sleep = None;
         let mut woke = self.expire_alarms(now);
         let io_generation = files.pipe_generation();
         for slot in self.used_slots() {
@@ -905,9 +1231,21 @@ impl<'a> Tasks<'a> {
             if ready {
                 task.make_ready();
                 woke = true;
+                continue;
             }
+            let tick = match task.state {
+                State::Sleeping(end)
+                | State::LeaseWait { deadline: end, .. }
+                | State::SignalWait { deadline: end, .. } => end,
+                State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } => {
+                    deadline.ticks
+                }
+                State::SignalSuspend { .. } => u64::MAX,
+                _ => continue,
+            };
+            sleep = Some(sleep.map_or(tick, |old: u64| old.min(tick)));
         }
-        woke
+        (woke, sleep)
     }
 
     fn next_runnable(
@@ -921,7 +1259,7 @@ impl<'a> Tasks<'a> {
                 return None;
             }
             self.rt_window.advance(now);
-            self.wake_waiters(now, files);
+            let (_, sleep) = self.wake_waiters(now, files);
             if let Some(next) = self.next_ready(now) {
                 return Some(next);
             }
@@ -930,7 +1268,7 @@ impl<'a> Tasks<'a> {
             #[cfg(feature = "ltp-target-timeout")]
             if self.real_timers.is_empty()
                 && self.posix_deadline().is_none()
-                && self.next_sleep() == Some(u64::MAX)
+                && sleep == Some(u64::MAX)
             {
                 let waiting = self.used_slots().find(|&slot| {
                     matches!(
@@ -947,7 +1285,7 @@ impl<'a> Tasks<'a> {
                         .unarmed_wait(self.slots[slot].id.pid, now);
                 }
             }
-            let deadline = self.next_deadline()?.min(case_limit);
+            let deadline = self.next_deadline(sleep)?.min(case_limit);
             // IDLE temporarily owns the same hardware timer.
             self.dispatch_timer.cancel();
             // Only compensate the timed sleeper responsible for this idle
@@ -1283,7 +1621,8 @@ impl<'a> Tasks<'a> {
             task.context.regs[3] = sp;
         }
         self.slots[child] = task;
-        if child >= LIMIT {
+        if thread {
+            self.thread_start = self.thread_start.min(child);
             self.thread_end = self.thread_end.max(child + 1);
         } else {
             self.process_end = self.process_end.max(child + 1);
@@ -1585,7 +1924,7 @@ pub(super) fn run(
         tasks.rt_window.advance(now);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
-        let woke = tasks.wake_waiters(now, fs.descriptors);
+        let (woke, sleep) = tasks.wake_waiters(now, fs.descriptors);
         // A default stop may target a thread blocked in a syscall. Retain its
         // original wait until another process continues the entire thread group.
         tasks.take_job_stop();
@@ -1608,7 +1947,10 @@ pub(super) fn run(
             tasks.switch(next.slot, next.queue, space, fs.descriptors);
             continue;
         }
-        let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
+        let mut deadline = tasks
+            .next_deadline(sleep)
+            .unwrap_or(case_limit)
+            .min(case_limit);
         if let Some(next) = selection {
             if next.slot == tasks.active && next.queue != tasks.turns.queue {
                 // The same task can continue under a different queue when a
@@ -1685,6 +2027,11 @@ pub(super) fn run(
         if let Some(delay) = cpu_delay {
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
+        // Batch-scoped 8-entry software TLB and 1-slot regular RAM fd cache;
+        // live only for this resume_until call while no VM/fd/mount op can run.
+        let mut inline_tlb: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
+        let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
+        let task_id = task.id;
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe {
             trap::resume_until(
@@ -1697,9 +2044,6 @@ pub(super) fn run(
                         return None;
                     }
                     match ctx.regs[11] {
-                        172 => Some(tgid),
-                        173 => Some(task.id.parent_pid),
-                        178 => Some(task.id.pid),
                         op @ (206 | 207)
                             if task.socket_wait.is_none() && task.receive_batch.is_none() =>
                         {
@@ -1709,93 +2053,92 @@ pub(super) fn run(
                                 socket_buffer,
                             )
                         }
-                        72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
-                        134 if private_actions => {
-                            // Only private resident pages, with permissions
-                            // checked separately even if new aliases old.
-                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
-                            let [_, new, old, ..] = args;
-                            if new != 0 {
-                                resident(new, 24, false)?;
-                            }
-                            if old != 0 {
-                                resident(old, 24, true)?;
-                            }
-                            Some(task.signals.sigaction(
-                                &mut tasks.actions[active],
-                                args,
-                                |ptr, bytes| {
-                                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
-                                    core::ptr::copy_nonoverlapping(
-                                        src,
-                                        bytes.as_mut_ptr(),
-                                        bytes.len(),
-                                    );
-                                    Ok(())
-                                },
-                                |ptr, bytes| {
-                                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
-                                    core::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        dst,
-                                        bytes.len(),
-                                    );
-                                    Ok(())
-                                },
-                            ) as usize)
-                        }
-                        // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
-                        // paths, unknown flags and reserved masks go to VFS.
-                        291 => {
-                            if resident(ctx.regs[5], 1, false)?.read() != 0 {
-                                return None;
-                            }
-                            let out = resident(ctx.regs[8], 256, true)?;
-                            let bytes = fs.descriptors.resident_statx(
-                                ctx.regs[4],
-                                ctx.regs[6],
-                                ctx.regs[7],
-                            )?;
-                            out.cast::<[u8; 256]>().write(bytes);
-                            Some(0)
-                        }
-                        169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
-                            resident(ctx.regs[4], 16, true)?;
-                            Some(crate::linux_time_abi::gettimeofday(
-                                [ctx.regs[4], 0, 0],
-                                crate::la::rtc::unix_nanoseconds,
-                                UserMemory::store,
-                            ) as usize)
-                        }
-                        113 => {
-                            let out = resident(ctx.regs[5], 16, true)?;
-                            let ns = clock::sample(ctx.regs[4] as i32, hz)?;
-                            out.cast::<[u8; 16]>().write(clock::timespec(ns));
-                            Some(0)
-                        }
-                        call @ (63 | 64) => {
+                        call @ (63 | 64 | 67 | 68) => {
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
-                            let write = call == 64;
-                            // Use the same nonblocking RAM write as the full
-                            // path. A miss has no side effects. Leave device
-                            // I/O, mappings and fault handling to their owners.
-                            if write
-                                && len <= PAGE_SIZE
-                                && suite_vm::independent_ram_buffer(ptr, len)
+                            let write = matches!(call, 64 | 68);
+                            let off = (call >= 67).then_some(ctx.regs[7] as i64);
+                            let ticks = ctx.trap_ticks();
+                            if len != 0
+                                && let Some(raw_ptr) =
+                                    resident_cached(ptr, len, !write, &mut inline_tlb)
                             {
-                                match fs.descriptors.try_ram_write::<UserMemory>(fd, ptr, len) {
+                                let res = if write {
+                                    fs.descriptors.fast_ram_write_raw(
+                                        &mut fast_fd,
+                                        fd,
+                                        raw_ptr.cast_const(),
+                                        len,
+                                        off,
+                                        limits.fsize.soft,
+                                        || super::vfs_realtime_at(ticks),
+                                    )
+                                } else {
+                                    fs.descriptors.fast_ram_read_raw(
+                                        &mut fast_fd,
+                                        fd,
+                                        raw_ptr,
+                                        len,
+                                        off,
+                                        || super::vfs_realtime_at(ticks),
+                                    )
+                                };
+                                sync_la_seek_hint(fs.descriptors, &fast_fd, ctx);
+                                match res {
                                     Ok(Some(n)) => return Some(n),
                                     Err(e) => return Some(e as usize),
                                     Ok(None) => {}
                                 }
                             }
-                            let data = resident(ptr, len, !write)?;
-                            let buf = core::slice::from_raw_parts_mut(data, len);
-                            fs.descriptors
-                                .resident_device_io(fd, buf, write)
-                                .then_some(len)
+                            inline_rw_slow(
+                                fs.descriptors,
+                                &mut fast_fd,
+                                &mut inline_tlb,
+                                ctx,
+                                call,
+                                fd,
+                                ptr,
+                                len,
+                                write,
+                                off,
+                                limits.fsize.soft,
+                                ticks,
+                            )
                         }
-                        _ => None,
+                        62 => {
+                            let res = fs.descriptors.fast_ram_lseek(
+                                &mut fast_fd,
+                                ctx.regs[4],
+                                ctx.regs[5] as i64,
+                                ctx.regs[6],
+                            );
+                            sync_la_seek_hint(fs.descriptors, &fast_fd, ctx);
+                            match res {
+                                Ok(Some(pos)) => Some(pos),
+                                Err(e) => Some(e as usize),
+                                Ok(None) => None,
+                            }
+                        }
+                        call @ (65 | 66 | 69 | 70) => inline_iov(
+                            fs.descriptors,
+                            &mut fast_fd,
+                            &mut inline_tlb,
+                            ctx,
+                            call,
+                            limits.fsize.soft,
+                        ),
+                        _ => inline_other(
+                            fs.descriptors,
+                            &mut fast_fd,
+                            &mut inline_tlb,
+                            ctx,
+                            task_id,
+                            tgid,
+                            hz,
+                            private_actions,
+                            &mut task.signals,
+                            tasks.actions,
+                            task.group,
+                        ),
                     }
                 },
             )
@@ -2295,7 +2638,7 @@ pub(super) fn run(
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
                             tasks.parked = None;
-                            tasks.actions[active].reset_caught();
+                            tasks.actions[task.group].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
                             task.altstack = AltStack::DISABLED;
@@ -2350,11 +2693,43 @@ pub(super) fn run(
                 }
                 _ => {
                     let task_tid = task.id.pid;
-                    if id == 64 {
-                        match fs
-                            .descriptors
-                            .try_ram_write::<UserMemory>(args[0], args[1], args[2])
-                        {
+                    if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
+                        let fast = match id {
+                            62 => fs
+                                .descriptors
+                                .try_ram_lseek(args[0], args[1] as i64, args[2]),
+                            63 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            64 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            67 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            68 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            82 | 83 => fs.descriptors.try_ram_sync(args[0]),
+                            _ => Ok(None),
+                        };
+                        match fast {
                             Ok(Some(n)) => {
                                 task.complete_syscall(n as isize);
                                 continue;

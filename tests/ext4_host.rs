@@ -6251,6 +6251,9 @@ fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
     f.clone_files(10, 10, 12, true, true, true).unwrap();
     f.exit_task(10);
     f.select_task(10, 12).unwrap();
+    // The process still owns its PID, even with the leader slot free.
+    assert_eq!(f.clone_files(10, 12, 10, false, true, false), Err(-22));
+    assert_eq!(f.clone_files(10, 12, 12, true, true, true), Err(-22));
     assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
     // Keep a separate reader while the last owner of the shared writer exits.
     f.clone_files(10, 12, 13, false, false, false).unwrap();
@@ -10301,6 +10304,12 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 f.select_process(11).unwrap();
                 assert_eq!(f.try_ram_write::<HostUser>(fd, 40, 2), Ok(None));
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                // Includes a denied read after the final mark disappeared.
+                assert_eq!(
+                    f.resident_ram::<Reader>(id, [fd, 81, 2, 3, 0, 0], || Some((42, 0))),
+                    Ok(None)
+                );
+                assert_eq!(SOURCE.get(), None);
                 HostUser::store(81, b"??").unwrap();
                 let args = [fd, 81, 2, 3, 0, 0];
                 assert_eq!(
@@ -10322,6 +10331,12 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 assert_eq!(call!(57, [fan, 0, 0, 0, 0, 0]), 0);
                 f.select_process(11).unwrap();
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                // Includes a denied read after the final mark disappeared.
+                assert_eq!(
+                    f.resident_ram::<Reader>(id, [fd, 81, 2, 3, 0, 0], || Some((42, 0))),
+                    Ok(None)
+                );
+                assert_eq!(SOURCE.get(), None);
                 let result = f.syscall_may_block::<Reader, _>(&mut fs, id, args, 11);
                 if answer == 2 {
                     assert_eq!(result, Some(-1));
@@ -11108,6 +11123,14 @@ fn stage4_dnotify_registration_events_and_lifecycle() {
         ),
         0
     );
+    for op in 63..=70 {
+        let ptr = if op % 2 == 0 { 192 } else { 224 };
+        assert_eq!(
+            files.resident_ram::<ResidentUser>(op, [ffd, ptr, 5, 1, 0, 0], || panic!("watched fd")),
+            Ok(None)
+        );
+    }
+    assert!(files.take_pending_signal().is_none());
     assert_eq!(call!(64, [ffd, 192, 5, 0, 0, 0]), 5);
     assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
     assert_eq!(call!(62, [ffd, 0, 0, 0, 0, 0]), 0);
@@ -12310,6 +12333,42 @@ fn inline_memory_devices_preserve_access_mode_and_eof() {
     assert!(files.resident_device_io(6, &mut buf, false));
     assert_eq!(buf, [0; 5]);
     assert!(!files.resident_device_io(3, &mut [1; 4097], false));
+
+    // RV can complete the same operations even when sampling the next
+    // timestamp would require an MMIO access on the full trap path.
+    let no_rtc = || panic!("memory devices must not sample the RTC");
+    for (fd, op) in [(3, 64), (4, 63), (5, 63), (7, 63), (3, 66)] {
+        assert_eq!(
+            files.resident_ram::<ResidentUser>(op, [fd, 128, 5, 0, 0, 0], no_rtc),
+            Ok(None)
+        );
+    }
+    // FastRamFd resolves the descriptor before attempting device I/O.
+    // Invalid descriptors must report EBADF without touching the RTC.
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(64, [999, 128, 5, 0, 0, 0], no_rtc),
+        Err(-9)
+    );
+    HostUser::store(128, &[0x71; 7]).unwrap();
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(64, [4, 129, 5, 0, 0, 0], no_rtc),
+        Ok(Some(5))
+    );
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(63, [3, 1023, 5, 0, 0, 0], no_rtc),
+        Ok(None)
+    );
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(64, [4, 1023, 5, 0, 0, 0], no_rtc),
+        Ok(None)
+    );
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(63, [3, 129, 5, 0, 0, 0], no_rtc),
+        Ok(Some(5))
+    );
+    let mut result = [0; 7];
+    HostUser::load(128, &mut result).unwrap();
+    assert_eq!(result, [0x71, 0, 0, 0, 0, 0, 0x71]);
 }
 
 #[test]
@@ -13330,6 +13389,148 @@ fn sysctl_cache_mask_evicts_disk_copies_without_changing_file_contents() {
     }
 }
 
+// Synthetic user pages are disjoint from the file store. A deliberately
+// small limit also exercises the no-side-effects miss before SIGXFSZ.
+struct ResidentUser;
+impl vfs::User for ResidentUser {
+    fn independent_ram_buffer(p: usize, n: usize, w: bool) -> bool {
+        HostUser::check(p, n, w)
+    }
+    fn check(p: usize, n: usize, w: bool) -> bool {
+        HostUser::check(p, n, w)
+    }
+    fn load(p: usize, b: &mut [u8]) -> Result<(), isize> {
+        HostUser::load(p, b)
+    }
+    fn store(p: usize, b: &[u8]) -> Result<(), isize> {
+        HostUser::store(p, b)
+    }
+    fn path(p: usize, b: &mut [u8]) -> Result<&str, isize> {
+        HostUser::path(p, b)
+    }
+    fn console_write(_: &[u8]) {
+        unreachable!()
+    }
+    fn fsize_limit() -> usize {
+        16
+    }
+}
+
+#[test]
+fn resident_ram_vector_snapshot_partial_faults_and_atime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/v-io\0").unwrap();
+    HostUser::store(64, b"abcd").unwrap();
+    assert_eq!(call!(56, [cwd, 16, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call!(23, [3, 0, 0, 0, 0, 0]), 4);
+    let entry = |i: usize, p: usize, n: usize| {
+        HostUser::store(256 + 16 * i, &p.to_le_bytes()).unwrap();
+        HostUser::store(264 + 16 * i, &n.to_le_bytes()).unwrap();
+    };
+    entry(0, 64, 2);
+    entry(1, usize::MAX, 0);
+    for (addr, n) in [(1023, 2), (65, 15), (65, usize::MAX), (usize::MAX, 1)] {
+        entry(2, addr, n);
+        assert_eq!(
+            f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((10, 0))),
+            Ok(None)
+        );
+        assert_eq!(call!(62, [4, 0, 2, 0, 0, 0]), 0);
+    }
+    entry(2, 66, 2);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((10, 0))),
+        Ok(Some(4))
+    );
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
+    assert_eq!(call!(62, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [4, 1023, 4, 0, 0, 0], || Some((20, 0))),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [3, 128, 2, 0, 0, 0], || Some((20, 0))),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [4, 130, 5, 0, 0, 0], || Some((21, 0))),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [4, 132, 1, 0, 0, 0], || Some((22, 0))),
+        Ok(Some(0))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..132], b"abcd"));
+    assert_eq!(call!(80, [4, 512, 0, 0, 0, 0]), 0);
+    assert!(user_word(584) >= 20);
+    assert_eq!(user_word(600), 10);
+
+    // Offsets belong to the positioned request, never to the dup pair.
+    let mut io =
+        |op, p, n, off| f.resident_ram::<ResidentUser>(op, [3, p, n, off, 0, 0], || Some((22, 1)));
+    assert_eq!(io(67, 128, 2, usize::MAX), Ok(None));
+    assert_eq!(io(68, 64, 4, 13), Ok(None)); // RLIMIT_FSIZE
+    assert_eq!(io(68, 64, 4, 4), Ok(Some(4)));
+    assert_eq!(io(67, 132, 6, 5), Ok(Some(3)));
+    USER.with_borrow(|b| assert_eq!(&b[132..135], b"bcd"));
+    entry(0, 64, 2);
+    entry(1, 66, 2);
+    assert_eq!(io(70, 256, 2, 8), Ok(Some(4)));
+    // The first read overwrites the address of the second iovec.
+    entry(0, 272, 2);
+    entry(1, 144, 3);
+    assert_eq!(io(69, 256, 2, 8), Ok(Some(4)));
+    USER.with_borrow(|b| {
+        assert_eq!(&b[272..274], b"ab");
+        assert_eq!(&b[144..146], b"cd");
+    });
+    entry(0, 148, 2);
+    entry(1, 1023, 3);
+    HostUser::store(148, b"XX").unwrap();
+    assert_eq!(io(65, 256, 2, 0), Ok(None));
+    USER.with_borrow(|b| assert_eq!(&b[148..150], b"XX"));
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
+    entry(1, 150, 2);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(65, [4, 256, 2, 0, 0, 0], || Some((22, 2))),
+        Ok(Some(4))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[148..152], b"abcd"));
+    assert_eq!(call!(62, [3, 0, 1, 0, 0, 0]), 8);
+    assert_eq!(call!(62, [4, 4, 0, 0, 0, 0]), 4);
+    assert_eq!(call!(56, [cwd, 16, 0o2001, 0, 0, 0]), 5);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, [5, 256, 3, 0, 0, 0], || Some((23, 0))),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [5, 128, 2, 0, 0, 0], || Some((23, 0))),
+        Ok(None)
+    );
+    assert_eq!(call!(26, [0, 0, 0, 0, 0, 0]), 6);
+    assert_eq!(call!(27, [6, 16, 3, 0, 0, 0]), 1);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, [4, 128, 2, 0, 0, 0], || Some((24, 0))),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((24, 0))),
+        Ok(None)
+    );
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
+}
+
 #[test]
 fn plain_ram_writes_keep_dup_offsets_and_defer_special_cases() {
     use vfs::User;
@@ -13492,4 +13693,282 @@ fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     map_b.release_page(p0_b);
     f.release_mapping(&map_a);
     f.release_mapping(&map_b);
+}
+
+#[test]
+fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(77).unwrap();
+    let cwd = -100isize as usize;
+
+    // Verify fast_copy_bytes / fast_zero_bytes across all 64 alignment pairs and edge lengths.
+    let mut src = [0u8; 4128];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+    }
+    for src_off in 0..8usize {
+        for dst_off in 0..8usize {
+            for &len in &[
+                0usize, 1, 7, 8, 15, 16, 23, 31, 32, 39, 40, 63, 64, 95, 129, 1024,
+            ] {
+                let mut dst = [0xAAu8; 1056];
+                unsafe {
+                    vfs::fast_copy_bytes(
+                        src.as_ptr().add(src_off),
+                        dst.as_mut_ptr().add(dst_off),
+                        len,
+                    );
+                }
+                assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+                unsafe {
+                    vfs::fast_zero_bytes(dst.as_mut_ptr().add(dst_off), len);
+                }
+                assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                assert!(dst[dst_off..dst_off + len].iter().all(|&b| b == 0));
+                assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+            }
+        }
+    }
+
+    // Create a RAM file in /tmp, write mid-page first to test deferred partial zeroing.
+    HostUser::store(0, b"/tmp/iozone_fast_raw\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    let payload = [0x5Au8; 1024];
+    assert_eq!(
+        unsafe {
+            f.try_ram_write_raw(
+                fd,
+                payload.as_ptr(),
+                payload.len(),
+                Some(1024),
+                usize::MAX,
+                || Some((1000, 1)),
+            )
+        },
+        Ok(Some(1024))
+    );
+    // Prefix 0..1024 must be zeroed (never exposing stale page bytes).
+    let mut out = [0xFFu8; 2048];
+    assert_eq!(
+        unsafe { f.try_ram_read_raw(fd, out.as_mut_ptr(), 2048, Some(0), || Some((1001, 2))) },
+        Ok(Some(2048))
+    );
+    assert!(out[..1024].iter().all(|&b| b == 0));
+    assert!(out[1024..2048].iter().all(|&b| b == 0x5A));
+
+    // Sparse hole read across page boundary + lseek SEEK_SET/CUR/END + fsync + resident_stat.
+    assert_eq!(
+        unsafe {
+            f.try_ram_write_raw(
+                fd,
+                payload.as_ptr(),
+                512,
+                Some(8192 + 512),
+                usize::MAX,
+                || Some((1002, 3)),
+            )
+        },
+        Ok(Some(512))
+    );
+    let mut hole = [0xEEu8; 2048];
+    assert_eq!(
+        unsafe { f.try_ram_read_raw(fd, hole.as_mut_ptr(), 2048, Some(4096), || Some((1003, 4))) },
+        Ok(Some(2048))
+    );
+    assert!(hole.iter().all(|&b| b == 0));
+
+    assert_eq!(f.try_ram_lseek(fd, 0, 2), Ok(Some(8192 + 1024)));
+    assert_eq!(f.try_ram_lseek(fd, -1024, 1), Ok(Some(8192)));
+    assert_eq!(f.try_ram_lseek(fd, 512, 0), Ok(Some(512)));
+    assert_eq!(f.try_ram_lseek(fd, -1, 0), Err(-22));
+    assert_eq!(f.try_ram_sync(fd), Ok(Some(0)));
+    let st = f.resident_stat(fd).expect("RAM file resident_stat");
+    assert_eq!(
+        u64::from_le_bytes(st[48..56].try_into().unwrap()),
+        8192 + 1024
+    );
+
+    // Vector raw write + vector raw read across two slices.
+    let mut v1 = [0x11u8; 300];
+    let mut v2 = [0x22u8; 724];
+    let write_slices = [(v1.as_mut_ptr(), v1.len()), (v2.as_mut_ptr(), v2.len())];
+    assert_eq!(
+        unsafe {
+            f.try_ram_vector_raw(
+                fd,
+                &write_slices,
+                true,
+                Some(4096 - 100),
+                usize::MAX,
+                || Some((1004, 5)),
+            )
+        },
+        Ok(Some(1024))
+    );
+    let mut r1 = [0u8; 300];
+    let mut r2 = [0u8; 724];
+    let read_slices = [(r1.as_mut_ptr(), r1.len()), (r2.as_mut_ptr(), r2.len())];
+    assert_eq!(
+        unsafe {
+            f.try_ram_vector_raw(
+                fd,
+                &read_slices,
+                false,
+                Some(4096 - 100),
+                usize::MAX,
+                || Some((1005, 6)),
+            )
+        },
+        Ok(Some(1024))
+    );
+    assert_eq!(r1, v1);
+    assert_eq!(r2, v2);
+
+    // RLIMIT_FSIZE overflow must return Ok(None) so full path clips & sends SIGXFSZ.
+    assert_eq!(
+        unsafe { f.try_ram_write_raw(fd, payload.as_ptr(), 1024, Some(0), 512, || None) },
+        Ok(None)
+    );
+
+    // An invalid fd must never match the empty cache or seek via slot zero.
+    let mut empty = vfs::FastRamFd::EMPTY;
+    assert_eq!(f.fast_ram_lseek(&mut empty, usize::MAX, 0, 0), Err(-9));
+    assert_eq!(f.fast_ram_sync(&mut empty, usize::MAX), Err(-9));
+    // Batch-cached FastRamFd across repeated seek/write/read/vector/sync & fd switch.
+    let mut cache = vfs::FastRamFd::EMPTY;
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
+    assert_eq!(
+        unsafe {
+            f.fast_ram_write_raw(
+                &mut cache,
+                fd,
+                payload.as_ptr(),
+                1024,
+                None,
+                usize::MAX,
+                || Some((2000, 1)),
+            )
+        },
+        Ok(Some(1024))
+    );
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 1), Ok(Some(1024)));
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
+    let mut back = [0u8; 1024];
+    assert_eq!(
+        unsafe {
+            f.fast_ram_read_raw(&mut cache, fd, back.as_mut_ptr(), 1024, None, || {
+                Some((2001, 2))
+            })
+        },
+        Ok(Some(1024))
+    );
+    assert_eq!(back, payload);
+    assert_eq!(f.fast_ram_sync(&mut cache, fd), Ok(Some(0)));
+
+    // Open second file O_RDONLY: seek & read hit fast path, write must fall back.
+    let ro_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(f.fast_ram_lseek(&mut cache, ro_fd, 0, 0), Ok(Some(0)));
+    let mut ro_buf = [0u8; 64];
+    assert_eq!(
+        unsafe {
+            f.fast_ram_read_raw(&mut cache, ro_fd, ro_buf.as_mut_ptr(), 64, None, || {
+                Some((2002, 3))
+            })
+        },
+        Ok(Some(64))
+    );
+    assert_eq!(&ro_buf[..], &payload[..64]);
+    assert_eq!(
+        unsafe {
+            f.fast_ram_write_raw(
+                &mut cache,
+                ro_fd,
+                payload.as_ptr(),
+                64,
+                None,
+                usize::MAX,
+                || Some((2003, 4)),
+            )
+        },
+        Ok(None)
+    );
+}
+
+// Adapt the synthetic address space to the same scatter/gather interface
+// as the kernels. Snapshot the iovecs before exposing any output pointers.
+impl vfs::FileState {
+    fn resident_ram<U: vfs::User>(
+        &mut self,
+        op: usize,
+        [fd, ptr, len, pos, ..]: [usize; 6],
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) -> Result<Option<usize>, isize> {
+        let write = matches!(op, 64 | 66 | 68 | 70);
+        let off = (op >= 67).then_some(pos as i64);
+        if len == 0 || off.is_some_and(|x| x < 0) {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        if matches!(op, 65 | 66 | 69 | 70) {
+            if len > 8 || !U::independent_ram_buffer(ptr, len * 16, false) {
+                return Ok(None);
+            }
+            let mut entries = [[0; 16]; 8];
+            U::load(ptr, entries[..len].as_flattened_mut())?;
+            for e in &entries[..len] {
+                parts.push((
+                    usize::from_le_bytes(e[..8].try_into().unwrap()),
+                    usize::from_le_bytes(e[8..].try_into().unwrap()),
+                ));
+            }
+        } else {
+            parts.push((ptr, len));
+        }
+        let mut left = vfs::RESIDENT_FILE_BYTES;
+        for &(p, n) in &parts {
+            if n > left || (n != 0 && !U::independent_ram_buffer(p, n, !write)) {
+                return Ok(None);
+            }
+            left -= n;
+        }
+        if matches!(op, 63 | 64) && self.resident_device_fd(fd, len, write) {
+            if !write {
+                U::store(ptr, &vec![0; len])?;
+            }
+            return Ok(Some(len));
+        }
+        USER.with_borrow_mut(|buf| {
+            let mut slices = Vec::new();
+            let base = buf.as_mut_ptr();
+            for (p, n) in parts {
+                if n == 0 {
+                    continue;
+                }
+                if p.checked_add(n).is_none_or(|e| e > buf.len()) {
+                    return Ok(None);
+                }
+                slices.push((base.wrapping_add(p), n));
+            }
+            let mut cache = vfs::FastRamFd::EMPTY;
+            // SAFETY: all slices refer to checked ranges of the exclusively
+            // borrowed mock memory. The file store is separate.
+            unsafe {
+                self.fast_ram_vector_raw(
+                    &mut cache,
+                    fd,
+                    &slices,
+                    write,
+                    off,
+                    U::fsize_limit(),
+                    timestamp,
+                )
+            }
+        })
+    }
 }

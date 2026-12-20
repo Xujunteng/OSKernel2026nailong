@@ -35,11 +35,9 @@ pub(crate) use frame_allocator::{frame_memory, select_exec_text};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
-#[cfg(feature = "disk-suite")]
-pub(crate) use page_table::check_user_range;
-#[cfg(feature = "disk-suite")]
-pub(crate) use page_table::copy_from_user;
 use page_table::{PTEFlags, PageTable};
+#[cfg(feature = "disk-suite")]
+pub(crate) use page_table::{check_user_range, copy_from_user, resident_user_slice, zero_user};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };
@@ -92,6 +90,15 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
                 pte.flags()
                     .contains(PTEFlags::V | PTEFlags::U | PTEFlags::X)
             })
+}
+
+/// The temporary root shares leaf tables with the original user root.
+/// Avoid reclaim here. The full fault handler owns memory pressure and files.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn inline_zero_store(token: usize, address: usize) -> bool {
+    user_buffer::user_buffer_end(address, 1).is_some()
+        && frame_memory().free > 0
+        && PageTable::from_token(token).resolve_zero_store(VirtAddr::from(address).floor())
 }
 
 /// The guest is stopped and trap.S has already switched to the kernel page

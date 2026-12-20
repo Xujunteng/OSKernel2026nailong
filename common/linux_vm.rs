@@ -19,7 +19,9 @@ pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
 // Both disk suites reserve private anonymous mappings before committing frames.
 const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
-    64 * 1024 * 1024 / PAGE
+    // RV grows its page metadata on demand. This is a virtual address
+    // budget; it reserves neither data frames nor page tables at exec.
+    128 * 1024 * 1024 / PAGE
 } else if cfg!(target_arch = "loongarch64") {
     48 * 1024 * 1024 / PAGE
 } else {
@@ -161,6 +163,29 @@ impl VmLayout {
         self.limit = limit;
     }
 
+    /// Keep the former low arena for high RV images. Preserve the sparse
+    /// window whenever it previously fitted, and never reach the trampoline.
+    #[cfg(target_arch = "riscv64")]
+    pub fn new_rv(base: usize, trampoline: usize) -> Option<Self> {
+        const MIN: usize = HEAP_PAGES + (64 << 20) / PAGE;
+        let room = trampoline.checked_sub(base)? / PAGE;
+        if room < MIN {
+            return None;
+        }
+        let mut layout = Self::new(base);
+        layout.limit = PAGES.min(room);
+        let before_sparse = reservations::START.saturating_sub(base) / PAGE;
+        if before_sparse >= MIN {
+            layout.limit = layout.limit.min(before_sparse);
+        }
+        Some(layout)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub fn arena_end(&self) -> usize {
+        self.base + self.limit * PAGE
+    }
+
     /// An unused process slot owns no live mappings. Clearing only the
     /// initialized prefix maintains a zero tail for the next occupant.
     #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
@@ -199,8 +224,12 @@ impl VmLayout {
         }
         #[cfg(target_arch = "riscv64")]
         if end > self.pages.len() {
+            // Small consecutive mappings must not copy the whole bitmap
+            // on every extension. Fall back to the minimum under pressure.
+            let extra = end - self.pages.len();
             self.pages
-                .try_reserve_exact(end - self.pages.len())
+                .try_reserve(extra)
+                .or_else(|_| self.pages.try_reserve_exact(extra))
                 .map_err(|_| ENOMEM)?;
             self.pages.resize(end, 0);
         }
@@ -210,6 +239,7 @@ impl VmLayout {
     #[cfg(target_arch = "riscv64")]
     pub fn try_fork(&self) -> Result<Self, isize> {
         let mut child = Self::new(self.base);
+        child.limit = self.limit;
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
@@ -237,7 +267,7 @@ impl VmLayout {
     }
 
     fn can_reserve(&self) -> bool {
-        self.base + PAGES * PAGE <= reservations::START
+        self.base + self.limit * PAGE <= reservations::START
     }
 
     pub fn base(&self) -> usize {
@@ -363,8 +393,8 @@ impl VmLayout {
         start as isize
     }
 
-    /// Select a free range for a hint, or replace exactly the selected mmap
-    /// pages on MAP_FIXED. The first HEAP_PAGES pages are reserved for brk.
+    /// Only a fixed private anonymous mapping can replace committed brk
+    /// pages. Keep hints and automatic placement outside the heap.
     pub fn mmap(
         &mut self,
         args: [usize; 6],
@@ -443,7 +473,12 @@ impl VmLayout {
         let hint = addr
             .checked_sub(self.base)
             .map(|off| off / PAGE)
-            .filter(|page| (HEAP_PAGES..=self.limit - count).contains(page));
+            .filter(|&page| {
+                (HEAP_PAGES..=self.limit - count).contains(&page)
+                    || (fixed
+                        && private_anon
+                        && page + count <= (self.program_break - self.base).div_ceil(PAGE))
+            });
         let available = |page: usize| {
             self.pages
                 .get(page..)
@@ -843,6 +878,38 @@ mod tests {
                 Ok(())
             }),
             BASE
+        );
+    }
+
+    #[test]
+    fn fixed_private_guard_can_only_replace_existing_heap_pages() {
+        let mut vm = VmLayout::new(BASE);
+        let mut guard = args(BASE, PAGE, MAP_PRIVATE | MAP_FIXED);
+        guard[2] = 0;
+        assert_eq!(vm.mmap(guard, |_, _, _| panic!()), ENOMEM);
+        let end = BASE + 2 * PAGE;
+        assert_eq!(vm.brk(end, |_, _| Ok(())), end);
+        let occupied = args(BASE, PAGE, MAP_PRIVATE | MAP_FIXED_NOREPLACE);
+        assert_eq!(vm.mmap(occupied, |_, _, _| panic!()), EEXIST);
+        assert_eq!(vm.mmap(guard, |_, _, _| Err(ENOMEM)), ENOMEM);
+        assert_eq!(vm.page_prot(BASE), Some(RW));
+        assert_eq!(
+            vm.mmap(guard, |r, prot, file| {
+                assert_eq!(r, BASE..BASE + PAGE);
+                assert!(prot == 0 && file.is_none());
+                Ok(())
+            }),
+            BASE as isize
+        );
+        assert_eq!(vm.page_prot(BASE), Some(0));
+        assert_eq!(vm.page_prot(BASE + PAGE), Some(RW));
+        assert_eq!(vm.brk(0, |_, _| panic!()), end);
+        guard[0] = end;
+        assert_eq!(vm.mmap(guard, |_, _, _| panic!()), ENOMEM);
+        let hint = args(BASE, PAGE, MAP_PRIVATE);
+        assert_eq!(
+            vm.mmap(hint, |_, _, _| Ok(())),
+            (BASE + HEAP_PAGES * PAGE) as isize
         );
     }
 

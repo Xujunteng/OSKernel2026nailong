@@ -312,6 +312,12 @@ impl Fanotifies {
         self.mark_count != 0
     }
 
+    // A listener can answer a permission event and remove its last mark
+    // before the blocked reader retries. The decision still binds.
+    pub(super) fn guards_access(&self) -> bool {
+        self.has_marks() || !self.pending.is_empty()
+    }
+
     pub(super) fn open(&mut self, init_flags: u32, event_f_flags: usize) -> Result<usize> {
         let index = self
             .slots
@@ -911,7 +917,7 @@ impl FileState {
         slot: usize,
         inode: u32,
     ) -> core::result::Result<(), IoError> {
-        if !self.fanotifies.has_marks() && self.fanotifies.pending.is_empty() {
+        if !self.fanotifies.guards_access() {
             return Ok(());
         }
         let tid = self.tasks[self.current].tid;

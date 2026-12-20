@@ -313,7 +313,9 @@ impl MemorySet {
             .find(|(_, area)| area.vpn_range.get_start() == start_vpn)
         {
             area.unmap(&mut self.page_table);
-            self.areas.remove(idx);
+            // Only supervisor stacks and per-thread trap frames are
+            // removed here. Their slots after the image are unordered.
+            self.areas.swap_remove(idx);
         }
     }
     fn push(&mut self, mut map_area: MapArea, data: Option<&[u8]>) {

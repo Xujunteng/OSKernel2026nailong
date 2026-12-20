@@ -19,6 +19,12 @@
 
 2026-12-18，B 在上述 ch5 的 `os/src/mm` 和 `os/src/task` 基础上调整 RV 的帧初始化、只读 ELF 整页复用、Sv39 批量页表遍历、派生与退出回收。新增的 [RV 隔离测试](scripts/test-b-exec-pages.sh) 使用团队自写的 [测试程序](tests/fixtures/b_exec_pages.c) 和现有系统调用头文件，无新增第三方依赖。
 
+2026-12-19，B 基于上列 ch5 固定版本和团队实现，修改 RV 的线程组轮转、内核栈与陷阱帧移除、Sv39 私有映射和按需分配的地址范围。双架构共用线程创建参数检查、描述符表查找和堆内保护页替换。LA 调整借用进程槽的扫描、唤醒及匿名页初始化。代码和独立回归探针均使用 Codex 辅助编写，沿用 GPL-3.0-only。未引入第三方实现或修改测试盘。
+
+同日 B 扩展 RV 内核驻留窗口对小块 RAM 文件读写和向量写入的处理，沿用团队用户缓冲校验、配额、时间戳和文件表机制。新增文件事件、部分读写及跨页故障回归。使用 Codex 辅助编写，沿用 GPL-3.0-only。
+
+同日 B 沿用 ch5 和团队实现，扩展 RV 受限驻留窗口的 RAM 文件定位与向量读写、空设备读写、信号屏蔽和健壮锁链表登记。私有匿名零页首次写入复用现有缺页处理，批量丢弃保留页权限。使用 Codex 辅助编写代码和独立测试，沿用 GPL-3.0-only，未新增依赖或改动比赛测试程序。
+
 各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
 
 额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
@@ -167,3 +173,9 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。
 
 2026-12-18，A 在上述 rCore ch5 的 RV 磁盘程序链路扩展只读 EXT4 代码页复用，主程序与解释器分别选取映像。在团队已有的常驻陷入路径和 VFS 中共用 RAM 节点属性查询与 stat 编码。新增回归由团队编写，无新增第三方源码或二进制。详见 [RV 回归记录](docs/a-abc-trap-cost.md)。
+
+2026-12-20，C 在 #129 复用本队 B 的 [私有零页检查](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37ec0ed041a0ef0618feecb34faa3b8453937bb) 与 [重试协议](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37bc86ea1db6f36e787664aa4acb452c09388ba)，接入 ch5 的驻留陷入入口，增加批内软件翻译失效和可执行页写出、原指令重试探针。沿用 GPL-3.0-only，无新增依赖。
+
+同日，C 复用本队 B [#128 的 udp_large 探针与 LA 链接地址](https://github.com/Xujunteng/OSKernel2026nailong/tree/8f7844df5d64d215570bbc70ad7ecf423a350c8f)，保持原报文、边界和逐字节断言。LA 上下文与信号帧按交叉工具链的 Linux LoongArch asm/sigcontext.h 中 LSX 布局自写，保存 32 个完整向量。未引入外部实现。
+
+C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），把跨页预检和实际传输接入 FastRamFd 分派，移除对只读用户源构造可变引用的做法。

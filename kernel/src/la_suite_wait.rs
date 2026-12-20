@@ -67,7 +67,7 @@ impl Tasks<'_> {
             .take()
             .unwrap_or(self.slots[owner].pgid);
         let mut live_child = false;
-        // fork raises process_end before dispatch, including borrowed slots.
+        // Only process leaders are waitable. Fork raises process_end before dispatch.
         // No child of this case can have been created beyond that bound.
         for (slot, child) in self.slots[..self.process_end].iter_mut().enumerate() {
             if !child.is_process(slot) || child.id.parent_pid != parent {

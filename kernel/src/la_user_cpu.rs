@@ -92,18 +92,14 @@ unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     }
 }
 
-// The same aligned copy also works for a whole validated user page.
+// Unrolled word copy for validated disjoint user/kernel buffers.
 /// # Safety
 /// The two ranges must be disjoint, valid for len bytes and stable throughout.
 #[cfg(feature = "la-suite")]
+#[inline]
 unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
-    if len == PAGE_SIZE && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
-        // SAFETY: the disjoint ranges are complete word-aligned pages.
-        unsafe { copy_private_page(src, dst) };
-    } else {
-        // SAFETY: byte alignment suffices for the caller's valid ranges.
-        unsafe { src.copy_to_nonoverlapping(dst, len) };
-    }
+    // SAFETY: caller guarantees disjoint valid ranges while PLV3 is stopped.
+    unsafe { crate::vfs::fast_copy_bytes(src, dst, len) };
 }
 
 #[repr(C, align(4096))]
@@ -822,45 +818,112 @@ fn walk_user(
 }
 
 #[cfg(feature = "la-suite")]
-static VFS_REALTIME_BASE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_BASE_TICKS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_LAST_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+struct VfsClock {
+    hz: u64,
+    ns_per_tick: u64,
+    resync: u64,
+    base_ticks: u64,
+    base_sec: u64,
+    base_nsec: u32,
+    last_sec: u64,
+    last_nsec: u32,
+}
 
 #[cfg(feature = "la-suite")]
-fn vfs_realtime_ns() -> Option<u64> {
-    let mut hz = VFS_REALTIME_HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
-        VFS_REALTIME_HZ.store(hz, Ordering::Relaxed);
+static mut VFS_CLOCK: VfsClock = VfsClock {
+    hz: 0,
+    ns_per_tick: 0,
+    resync: 1,
+    base_ticks: 0,
+    base_sec: 0,
+    base_nsec: 0,
+    last_sec: 0,
+    last_nsec: 0,
+};
+
+#[cfg(feature = "la-suite")]
+#[cold]
+#[inline(never)]
+fn vfs_realtime_slow(clk: &mut VfsClock, now_ticks: u64) -> Option<(i64, u32)> {
+    if clk.hz == 0 {
+        let hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
+        clk.hz = hz;
+        clk.ns_per_tick = if hz != u64::MAX && 1_000_000_000u64.is_multiple_of(hz) {
+            1_000_000_000u64 / hz
+        } else {
+            0
+        };
+        clk.resync = if hz == u64::MAX { 0 } else { (hz / 20).max(1) };
     }
-    if hz == u64::MAX {
-        return crate::la::rtc::unix_nanoseconds();
+    if clk.hz == u64::MAX {
+        let ns = crate::la::rtc::unix_nanoseconds()?;
+        return Some(((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32));
     }
-    let now_ticks = crate::la::constant_clock::ticks();
-    let base_ns = VFS_REALTIME_BASE_NS.load(Ordering::Relaxed);
-    let base_ticks = VFS_REALTIME_BASE_TICKS.load(Ordering::Relaxed);
-    let resync = (hz / 20).max(1);
-    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        let delta_ns =
-            ((u128::from(now_ticks - base_ticks) * 1_000_000_000) / u128::from(hz)) as u64;
-        let est = base_ns.saturating_add(delta_ns);
-        let last = VFS_REALTIME_LAST_NS.load(Ordering::Relaxed);
-        let ns = est.max(last);
-        VFS_REALTIME_LAST_NS.store(ns, Ordering::Relaxed);
-        return Some(ns);
+    if clk.base_sec != 0 && now_ticks >= clk.base_ticks && now_ticks - clk.base_ticks < clk.resync {
+        let dt = now_ticks - clk.base_ticks;
+        let delta_ns = ((u128::from(dt) * 1_000_000_000) / u128::from(clk.hz)) as u64;
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
     }
     let sampled = crate::la::rtc::unix_nanoseconds()?;
-    let last = VFS_REALTIME_LAST_NS.load(Ordering::Relaxed);
-    let ns = sampled.max(last);
-    VFS_REALTIME_BASE_NS.store(ns, Ordering::Relaxed);
-    VFS_REALTIME_BASE_TICKS.store(now_ticks, Ordering::Relaxed);
-    VFS_REALTIME_LAST_NS.store(ns, Ordering::Relaxed);
-    Some(ns)
+    let sec = sampled / 1_000_000_000;
+    let nsec = (sampled % 1_000_000_000) as u32;
+    let (sec, nsec) = if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+        (clk.last_sec, clk.last_nsec)
+    } else {
+        (sec, nsec)
+    };
+    clk.base_sec = sec;
+    clk.base_nsec = nsec;
+    clk.base_ticks = now_ticks;
+    clk.last_sec = sec;
+    clk.last_nsec = nsec;
+    Some((sec as i64, nsec))
+}
+
+#[cfg(feature = "la-suite")]
+#[inline]
+pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
+    // SAFETY: single boot hart with interrupts masked during kernel/inline calls.
+    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+    if clk.ns_per_tick != 0
+        && clk.base_sec != 0
+        && now_ticks >= clk.base_ticks
+        && now_ticks - clk.base_ticks < clk.resync
+    {
+        let delta_ns = (now_ticks - clk.base_ticks).wrapping_mul(clk.ns_per_tick);
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
+    }
+    vfs_realtime_slow(clk, now_ticks)
+}
+
+#[cfg(feature = "la-suite")]
+#[inline]
+pub(super) fn vfs_realtime() -> Option<(i64, u32)> {
+    vfs_realtime_at(crate::la::constant_clock::ticks())
 }
 
 #[cfg(feature = "la-suite")]
@@ -946,7 +1009,7 @@ impl crate::vfs::User for UserMemory {
         let (first_dst, first_avail) = user_chunk(address, true).ok_or(-14isize)?;
         if first_avail >= len {
             // SAFETY: single validated writable user page while PLV3 is stopped.
-            unsafe { input.as_ptr().copy_to_nonoverlapping(first_dst, len) };
+            unsafe { copy_user_bytes(input.as_ptr(), first_dst, len) };
             return Ok(());
         }
         const STACK_CHUNKS: usize = 16;
@@ -979,14 +1042,52 @@ impl crate::vfs::User for UserMemory {
         Ok(())
     }
 
+    fn zero_user(address: usize, len: usize) -> Result<(), isize> {
+        if len == 0 {
+            return Ok(());
+        }
+        address.checked_add(len).ok_or(-14isize)?;
+        let (first_dst, first_avail) = user_chunk(address, true).ok_or(-14isize)?;
+        if first_avail >= len {
+            // SAFETY: single validated writable user page while PLV3 is stopped.
+            unsafe { crate::vfs::fast_zero_bytes(first_dst, len) };
+            return Ok(());
+        }
+        const STACK_CHUNKS: usize = 16;
+        let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+        chunks[0] = (first_dst, first_avail);
+        let mut count = 1;
+        let mut done = first_avail;
+        while done < len && count < STACK_CHUNKS {
+            let (dst, avail) = user_chunk(address + done, true).ok_or(-14isize)?;
+            let step = avail.min(len - done);
+            chunks[count] = (dst, step);
+            count += 1;
+            done += step;
+        }
+        if done < len && !Self::check(address + done, len - done, true) {
+            return Err(-14);
+        }
+        for &(dst, step) in &chunks[..count] {
+            // SAFETY: complete user range was validated writable before the first store.
+            unsafe { crate::vfs::fast_zero_bytes(dst, step) };
+        }
+        if done < len {
+            walk_user(address + done, len - done, true, |target, _, n| {
+                // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
+                unsafe { crate::vfs::fast_zero_bytes(target, n) };
+            });
+        }
+        Ok(())
+    }
+
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
         let len = Self::read_c_string(address, output)?;
         core::str::from_utf8(&output[..len]).map_err(|_| -22)
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = vfs_realtime_ns()?;
-        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+        vfs_realtime()
     }
 
     fn console_write(bytes: &[u8]) {

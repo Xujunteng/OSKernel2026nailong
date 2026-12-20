@@ -229,16 +229,41 @@ static void accounting(void) {
 static volatile int leader_tid, worker_done;
 static volatile i64 available;
 static char worker_stack[16384] __attribute__((aligned(16)));
-extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 tls, i64 ctid);
+extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 arg3, i64 arg4);
+extern i64 start_worker3(i64 *args, i64 size);
 #ifdef __riscv
+asm(".text\n.global start_worker3\nstart_worker3:\nli a7,435\necall\n"
+    "bnez a0,1f\ntail run_worker\n1: ret\n");
 asm(".text\n.global start_worker\nstart_worker:\nli a7,220\necall\n"
     "bnez a0,1f\ntail run_worker\n1: ret\n");
 #else
+asm(".text\n.global start_worker3\nstart_worker3:\nli.w $a7,435\nsyscall 0\n"
+    "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
 asm(".text\n.global start_worker\nstart_worker:\nli.w $a7,220\nsyscall 0\n"
     "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
 #endif
 
+enum { WORKERS = 48 };
+static int gate, entered, completed, tids[WORKERS], tokens[WORKERS];
+
 void run_worker(void) {
+    if (__atomic_load_n(&gate, __ATOMIC_ACQUIRE)) {
+        // Use TLS to find the matching TID. TLS and clear_tid must not swap.
+        i64 tp;
+#ifdef __riscv
+        asm volatile("mv %0,tp" : "=r"(tp));
+#else
+        asm volatile("or %0,$tp,$zero" : "=r"(tp));
+#endif
+        CHECK(tp >= (i64)tokens && tp < (i64)(tokens + WORKERS) && !(tp & 3));
+        int slot = (tp - (i64)tokens) / sizeof(int);
+        CHECK(__atomic_load_n(&tids[slot], __ATOMIC_ACQUIRE) == SYS(178,0,0,0,0,0,0));
+        __atomic_add_fetch(&entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) == 1)
+            SYS(98,&gate,128,1,0,0,0);
+        __atomic_add_fetch(&completed, 1, __ATOMIC_RELEASE);
+        quit(0);
+    }
     for (int i = 0; leader_tid && i < 128; ++i) SYS(124,0,0,0,0,0,0);
     if (leader_tid) quit(1);
 #ifdef __riscv
@@ -249,6 +274,193 @@ void run_worker(void) {
     SAY(ARCH " worker outlived leader\n");
     quit(0);
 }
+
+// Borrow process slots on LA and cross the RV scheduler's short queue.
+// Keep all workers alive across fork/wait, then check every clear_tid.
+static void many_workers(void) {
+    enum { STACK = 16384, SPAN = WORKERS * STACK };
+    i64 start = SYS(222,0,SPAN,3,0x22,-1,0);
+    CHECK(start > 0);
+    __atomic_store_n(&gate, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < WORKERS; i++) {
+        void *sp = (void *)(start + (i+1)*STACK);
+        i64 addr = (i64)&tids[i];
+        // Share the VM, fs, files, signals and semaphore undo list.
+        // Request SETTLS, PARENT_SETTID and CHILD_CLEARTID on both ABIs.
+        const i64 flags = 0x3d0f00;
+        i64 tls = (i64)&tokens[i];
+        i64 args[11] = {flags,0,addr,addr,0,(i64)sp-STACK,STACK,tls,0,0,0};
+        i64 tid;
+        if (i % 2)
+            tid = start_worker3(args,sizeof(args));
+        else
+#ifdef __riscv
+            tid = start_worker(flags,sp,addr,tls,addr);
+#else
+            tid = start_worker(flags,sp,addr,addr,tls);
+#endif
+        CHECK(tid > 0 && tids[i] == tid);
+    }
+    for (int i = 0; i < 2048 && __atomic_load_n(&entered, __ATOMIC_ACQUIRE) < WORKERS; i++)
+        SYS(124,0,0,0,0,0,0);
+    CHECK(__atomic_load_n(&entered, __ATOMIC_ACQUIRE) == WORKERS);
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) quit(37);
+    int status = -1;
+    CHECK(SYS(260,pid,&status,0,0,0,0) == pid && status == (37 << 8));
+    __atomic_store_n(&gate, 2, __ATOMIC_RELEASE);
+    CHECK(SYS(98,&gate,129,WORKERS,0,0,0) >= 0);
+    for (int j = 0; j < WORKERS; j++) {
+        for (int i = 0; i < 2048 && __atomic_load_n(&tids[j], __ATOMIC_ACQUIRE); i++)
+            SYS(124,0,0,0,0,0,0);
+        CHECK(__atomic_load_n(&tids[j], __ATOMIC_ACQUIRE) == 0);
+    }
+    CHECK(__atomic_load_n(&completed, __ATOMIC_ACQUIRE) == WORKERS);
+    CHECK(SYS(215,start,SPAN,0,0,0,0) == 0);
+    SAY(ARCH " concurrent workers passed\n");
+}
+
+#ifdef __riscv
+// Short repeated calls must use the ordinary thread's mask and list.
+// On unblocking a pending signal the kernel must dispatch it before exit.
+static void thread_state(void) {
+    i64 original, observed, saved, size;
+    i64 list[3] = {0,0,0};
+    list[0]=(i64)list;
+    CHECK(SYS(135,0,0,&original,8,0,0)==0);
+    CHECK(SYS(100,0,&saved,&size,0,0,0)==0 && size==24);
+    i64 mask=1L<<9, empty=0;
+    CHECK(SYS(135,2,&empty,0,8,0,0)==0);
+    for (int i=0; i<72; ++i) {
+        i64 both=mask | (1L<<8) | (1L<<18);
+        CHECK(SYS(135,2,&both,&both,8,0,0)==0 && both==0);
+        CHECK(SYS(99,list,24,0,0,0,0)==0);
+        CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==mask);
+        CHECK(SYS(135,1,&mask,&observed,8,0,0)==0 && observed==mask);
+    }
+    CHECK(SYS(135,2,&mask,-1,8,0,0)==-14);
+    CHECK(SYS(135,2,-1,&observed,8,0,0)==-14);
+    CHECK(SYS(135,3,&mask,0,8,0,0)==-22);
+    CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==0);
+    CHECK(SYS(99,0,23,0,0,0,0)==-22);
+    CHECK(SYS(100,0,&observed,&size,0,0,0)==0 && observed==(i64)list && size==24);
+    CHECK(SYS(99,saved,24,0,0,0,0)==0);
+    i64 pid=SYS(220,17,0,0,0,0,0);
+    CHECK(pid>=0);
+    if (!pid) {
+        CHECK(SYS(135,0,&mask,0,8,0,0)==0);
+        CHECK(SYS(129,SYS(172,0,0,0,0,0,0),10,0,0,0,0)==0);
+        CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==mask);
+        SYS(135,1,&mask,0,8,0,0);
+        quit(2);
+    }
+    int status=0;
+    CHECK(SYS(260,pid,&status,0,0,0,0)==pid && (status&127)==10);
+    CHECK(SYS(135,2,&original,0,8,0,0)==0);
+    SAY("RV thread state passed\n");
+}
+
+// Consecutive first writes cross both page and trap-window boundaries.
+// The faulting store must replay exactly. Its input registers must survive.
+static void zero_stores(void) {
+    enum { PAGES = 640, PAGE = 4096 };
+    i64 r = SYS(222,0,PAGES*PAGE,3,0x22,-1,0);
+    CHECK(r > 0);
+    volatile i64 *p = (volatile i64 *)r;
+    for (int n=0; n<2; ++n) {
+        for (i64 i=0; i<PAGES; ++i) {
+            i64 index = n ? PAGES-i-1 : i;
+            register i64 value asm("a0") = 0x123400L + index;
+            register i64 addr asm("a1") = r + index*PAGE;
+            asm volatile("sd %0, 0(%1)" : "+r"(value), "+r"(addr) : : "memory");
+            CHECK(value == 0x123400L + index && addr == r + index*PAGE);
+        }
+        for (i64 i=0; i<PAGES; ++i) {
+            CHECK(p[i*PAGE/8] == 0x123400L+i);
+            CHECK(p[i*PAGE/8+1] == 0);
+        }
+        CHECK(SYS(233,r,PAGES*PAGE,4,0,0,0) == 0);
+        for (i64 i=0; i<PAGES; ++i) CHECK(!p[i*PAGE/8]);
+    }
+    CHECK(SYS(215,r,PAGES*PAGE,0,0,0,0) == 0);
+    // Read-only zero pages must never gain write permission on a retry.
+    // The adjacent writable page arms the same sequence of user stores.
+    for (int prot=0; prot<=1; ++prot) {
+        i64 q=SYS(222,0,8192,3,0x22,-1,0);
+        CHECK(q>0 && SYS(226,q+4096,4096,prot,0,0,0)==0);
+        i64 child=SYS(220,17,0,0,0,0,0);
+        CHECK(child>=0);
+        if (!child) {
+            *(volatile unsigned char *)q=5;
+            *(volatile unsigned char *)(q+4096)=7;
+            quit(3);
+        }
+        int status=0;
+        CHECK(SYS(260,child,&status,0,0,0,0)==child && (status&127)==11);
+        CHECK(SYS(226,q+4096,4096,3,0,0,0)==0);
+        CHECK(!*(volatile unsigned char *)q && !*(volatile unsigned char *)(q+4096));
+        CHECK(SYS(215,q,8192,0,0,0,0)==0);
+    }
+    SAY("RV private stores passed\n");
+}
+
+// MADV_DONTNEED must reset only the selected private pages, even when
+// fork shares their frames and the interval straddles an Sv39 leaf table.
+static void discard_private(void) {
+    enum { PAGE = 4096, SIZE = 6 << 20 };
+    i64 base = SYS(222,0,SIZE,3,0x22,-1,0);
+    CHECK(base > 0);
+    i64 edge = (base + (4L << 20)) & ~((2L << 20) - 1);
+    volatile char *p = (volatile char *)edge;
+    for (int j=-3; j<=2; ++j) p[j*PAGE] = 10+j;
+    CHECK(SYS(226,edge-PAGE,PAGE,1,0,0,0) == 0);
+    CHECK(SYS(226,edge,PAGE,0,0,0,0) == 0);
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        for (int j=0; j<2; ++j) {
+            CHECK(SYS(233,edge-2*PAGE,4*PAGE,4,0,0,0) == 0);
+            CHECK(p[-3*PAGE] == 7 && p[2*PAGE] == 12);
+            CHECK(!p[-2*PAGE] && !p[-PAGE] && !p[PAGE]);
+            CHECK(SYS(113,1,edge-PAGE,0,0,0,0) == -14);
+            CHECK(SYS(113,1,edge,0,0,0,0) == -14);
+            p[PAGE] = 42;
+        }
+        CHECK(SYS(226,edge-PAGE,2*PAGE,3,0,0,0) == 0);
+        CHECK(!p[-PAGE] && !p[0]);
+        p[0] = 17;
+        CHECK(!p[-PAGE] && p[PAGE] == 42);
+        quit(0);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && !status);
+    CHECK(SYS(226,edge-PAGE,2*PAGE,3,0,0,0) == 0);
+    for (int j=-3; j<=2; ++j) CHECK(p[j*PAGE] == 10+j);
+    CHECK(SYS(215,base,SIZE,0,0,0,0) == 0);
+    SAY("RV private discard passed\n");
+}
+
+// A large writable reservation spans many leaf tables. Exercise both ends,
+// a leaf boundary, a hole, and fresh zeroes after reuse.
+static void wide_private(void) {
+    enum { SIZE = 80 << 20, PAGE = 4096 };
+    for (int pass = 0; pass < 2; pass++) {
+        i64 p = SYS(222,0,SIZE,3,0x22,-1,0);
+        CHECK(p > 0);
+        i64 edge = (p + (2 << 20)) & ~((2L << 20) - 1);
+        volatile char *a = (volatile char *)p;
+        volatile char *b = (volatile char *)edge;
+        CHECK(!a[0] && !a[SIZE-1] && !b[-1] && !b[0]);
+        a[0] = a[SIZE-1] = b[-1] = b[0] = 1;
+        CHECK(SYS(215,edge-PAGE,2*PAGE,0,0,0,0) == 0);
+        CHECK(SYS(222,edge-PAGE,2*PAGE,3,0x32,-1,0) == edge-PAGE);
+        CHECK(!b[-1] && !b[0] && a[SIZE-1] == 1);
+        CHECK(SYS(215,p,SIZE,0,0,0,0) == 0);
+    }
+    SAY("RV wide private mapping passed\n");
+}
+#endif
 
 static void leader_exit(void) {
     i64 child = SYS(220,17,0,0,0,0,0);
@@ -302,9 +514,123 @@ static void large_private(void) {
 }
 #endif
 
+// A private MAP_FIXED guard may replace part of brk without moving it.
+static void heap_guard(void) {
+    i64 base = SYS(214,0,0,0,0,0,0);
+    i64 end = base + 8192;
+    CHECK(base > 0 && SYS(214,end,0,0,0,0,0) == end);
+    volatile char *p = (volatile char *)base;
+    p[0] = 3;
+    p[4096] = 7;
+    CHECK(SYS(222,base,4096,0,0x32,-1,0) == base);
+    CHECK(SYS(113,1,base,0,0,0,0) == -14);
+    CHECK(SYS(214,0,0,0,0,0,0) == end && p[4096] == 7);
+    CHECK(SYS(226,base,4096,3,0,0,0) == 0);
+    CHECK(!p[0] && p[4096] == 7);
+    CHECK(SYS(214,base,0,0,0,0,0) == base);
+    SAY(ARCH " heap guard passed\n");
+}
+
+#ifdef __riscv
+// Repeated transfers can take the resident window. Exercise a two-page
+// buffer and the ordinary short-transfer fallback at an inaccessible page.
+static void file_buffers(void) {
+    const char path[] = "/tmp/resident-data";
+    i64 fd = SYS(56,-100,path,0102,0600,0,0);
+    CHECK(fd >= 3);
+    i64 dup = SYS(23,fd,0,0,0,0,0);
+    CHECK(dup >= 3 && dup != fd);
+    i64 map = SYS(222,0,12288,3,0x22,-1,0);
+    CHECK(map > 0 && SYS(226,map+8192,4096,0,0,0,0) == 0);
+    unsigned char *data = (void *)(map+4095);
+    for (int i=0; i<1025; ++i) data[i]=(i*31+7)&255;
+    i64 v[] = { (i64)data, 1024, -1, 0, (i64)data+1024, 1 };
+    for (int i=0; i<12; ++i) CHECK(SYS(66,fd,v,3,0,0,0)==1025);
+    CHECK(SYS(62,dup,0,1,0,0,0)==12300);
+    CHECK(SYS(62,dup,0,0,0,0,0)==0);
+    for (int i=0; i<12; ++i) {
+        for (int j=0; j<1025; ++j) data[j]=0;
+        CHECK(SYS(63,fd,data,1025,0,0,0)==1025);
+        for (int j=0; j<1025; ++j) CHECK(data[j]==((j*31+7)&255));
+    }
+    CHECK(SYS(63,dup,data,4,0,0,0)==0);
+    v[1]=2;
+    v[4]=map+8192;
+    CHECK(SYS(66,fd,v,3,0,0,0)==2);
+    CHECK(SYS(66,fd,v,3,0,0,0)==2);
+    CHECK(SYS(62,dup,0,1,0,0,0)==12304);
+    CHECK(SYS(62,fd,0,0,0,0,0)==0);
+    CHECK(SYS(63,dup,data,8,0,0,0)==8);
+    CHECK(SYS(63,dup,map+8190,4,0,0,0)==2);
+    CHECK(SYS(63,fd,map+8192,2,0,0,0)==-14);
+    CHECK(SYS(62,fd,0,1,0,0,0)==10);
+    // Preserve the shared seek position over scalar and vectored requests.
+    unsigned char src[8] = { 3, 5, 7, 11, 13, 17, 19, 23 }, dst[8];
+    i64 put[4] = { (i64)src,3,(i64)(src+3),5 };
+    i64 get[4] = { (i64)dst,5,(i64)(dst+5),3 };
+    for (i64 n=0; n<40; ++n) {
+        src[0] = (unsigned char)n;
+        CHECK(SYS(68,fd,src,8,4093,0,0)==8);
+        CHECK(SYS(69,dup,get,2,4093,0,0)==8);
+        for (int k=0;k<8;k++) CHECK(src[k]==dst[k]);
+        src[1] = (unsigned char)(n+9);
+        CHECK(SYS(70,dup,put,2,8189,0,0)==8);
+        CHECK(SYS(67,fd,dst,8,8189,0,0)==8);
+        for (int k=0;k<8;k++) CHECK(src[k]==dst[k]);
+    }
+    CHECK(SYS(67,fd,dst,8,-1,0,0)==-22);
+    CHECK(SYS(62,dup,0,1,0,0,0)==10);
+    CHECK(SYS(62,fd,4093,0,0,0,0)==4093);
+    CHECK(SYS(65,dup,get,2,0,0,0)==8);
+    // Guard bytes, aligned blocks, unaligned edges and a final byte
+    // immediately before a PROT_NONE page.
+    unsigned char *block = (void *)(map+4096);
+    for (int i=0; i<4096; ++i) block[i]=(i*37+3)&255;
+    CHECK(SYS(68,fd,block,4096,0,0,0)==4096);
+    for (int n=1; n<=136; ++n) {
+        int start=4096-n;
+        block[start-1]=0xa7;
+        for (int i=start; i<4096; ++i) block[i]=0xcc;
+        CHECK(SYS(67,dup,block+start,n,start,0,0)==n);
+        CHECK(block[start-1]==0xa7);
+        for (int i=start; i<4096; ++i) CHECK(block[i]==((i*37+3)&255));
+    }
+    for (int i=0; i<4096; ++i) block[i]=0;
+    CHECK(SYS(67,dup,block,4096,0,0,0)==4096);
+    for (int i=0; i<4096; ++i) CHECK(block[i]==((i*37+3)&255));
+    // The preflight covers every page, including a fault at the very end.
+    unsigned char *wide=(void *)map;
+    for (int k=0;k<8192;k++) wide[k]=(k*5+21)&255;
+    for (int i=0;i<37;i++) {
+        CHECK(SYS(68,fd,map,8192,0,0,0)==8192);
+        wide[0]=wide[4095]=wide[4096]=wide[8191]=0;
+        CHECK(SYS(67,dup,map,8192,0,0,0)==8192);
+        CHECK(wide[0]==21 && wide[4095]==16 && wide[4096]==21 && wide[8191]==16);
+    }
+    CHECK(SYS(67,dup,map,8193,0,0,0)==8192);
+    for (int k=0;k<8192;k++) CHECK(wide[k]==((k*5+21)&255));
+    CHECK(SYS(62,fd,0,1,0,0,0)==4101);
+    CHECK(SYS(215,map,12288,0,0,0,0)==0);
+    CHECK(SYS(57,dup,0,0,0,0,0)==0);
+    CHECK(SYS(57,fd,0,0,0,0,0)==0);
+    CHECK(SYS(35,-100,path,0,0,0,0)==0);
+    SAY("RV file buffers passed\n");
+}
+#endif
+
+
 void _start(void) {
+    heap_guard();
     leader_exit();
     stack_lifetime();
+    many_workers();
+#ifdef __riscv
+    file_buffers();
+    wide_private();
+    discard_private();
+    zero_stores();
+    thread_state();
+#endif
     guarded_stacks();
     vm_range();
 #ifdef __loongarch__
