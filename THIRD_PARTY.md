@@ -120,7 +120,7 @@ LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的
 
 2026-12-20，B 使用 Codex 辅助，在团队 LA 单核用户态入口和匿名映射管理器上独立实现数据页首次访问重试。设计参考 [cips-1 的单页对失效说明](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/DESIGN.md)，指令语义核对 [LoongArch 卷一 §4.2.4.7](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html) 和 [Linux v6.12 的 LA TLB 处理](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/mm/tlb.c)。只在同一用户根、单个非全局匿名叶项、原调度期限内重试，保留 VM 普通处理。未移入外队或 Linux 的代码、二进制和依赖，新增实现沿用 GPL-3.0-only。
 
-B 针对合入 #131 后的新主线更新了该路径。LA 首次缺页成功后，在下一次驻留系统调用前丢弃该批次的读写翻译，保留原指令、LSX 上下文和硬件期限。使用 Codex 辅助，未新增依赖。
+B 针对合入 #131 后的新主线更新了该路径。LA 首次缺页成功后，在下一次驻留系统调用前丢弃该批次的读写翻译，保留原指令、LSX 上下文和硬件期限。RV 沿用已合并的批内用户根及软件翻译失效机制，只在分配器已有的借用中检查空闲帧。内存压力留给普通缺页路径。使用 Codex 辅助，未新增依赖。
 
 2026-11-29，B 在 RV 磁盘内核原有的 ch5 页表与页框分配器上实现私有匿名零页和 fork 写时复制，使用 Sv39 为内核保留的 RSW 位。System V 共享内存登记、映射和探针为团队新增代码，采用 GPL-3.0-only。接口与结构体布局对照 Linux v6.12，未引入第三方实现。历史盘内的 iozone 3.506 和 musl 仅作只读验证。[Linux shm 实现与 ABI](https://github.com/torvalds/linux/blob/v6.12/ipc/shm.c) · [RISC-V supervisor 规范](https://docs.riscv.org/reference/isa/priv/supervisor.html)
 

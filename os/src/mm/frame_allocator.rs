@@ -314,11 +314,20 @@ pub(super) fn image_frame(
 /// Resolve a write into private anonymous memory. Each resident leaf owns
 /// one reference. A missing source denotes the permanent read-only zero page.
 #[cfg(feature = "disk-suite")]
-pub(super) fn make_private_writable(source: Option<PhysPageNum>) -> Option<PhysPageNum> {
+pub(super) fn make_private_writable(
+    source: Option<PhysPageNum>,
+    reclaim: bool,
+) -> Option<PhysPageNum> {
     let mut allocator = FRAME_ALLOCATOR.exclusive_access();
     // Evict before checking exclusivity. The cache might hold the only
     // other reference to a page made writable by mprotect.
     if allocator.current == allocator.end && allocator.recycled.is_empty() {
+        // The resident path cannot reclaim cached text. Check the free
+        // list under the same borrow as alloc_private, before alloc can
+        // evict any page. On a miss the original store takes a full trap.
+        if !reclaim {
+            return None;
+        }
         allocator.clear_text();
     }
     let start = allocator.start;
