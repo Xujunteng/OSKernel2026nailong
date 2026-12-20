@@ -244,6 +244,67 @@ static void related(i64 self, i64 supervisor) {
 }
 #endif
 
+// Exercise both the private single-page device path and the full user
+// copy path. No successful prefix when page two fails validation.
+static void devices(void) {
+    i64 zero = SYS(56,-100,"/dev/zero",0,0,0,0);
+    i64 null = SYS(56,-100,"/dev/null",2,0,0,0);
+    CHECK(zero >= 0 && null >= 0);
+    unsigned long value;
+    for (int i = 0; i < 256; i++) {
+        value = ~0UL;
+        CHECK(SYS(64,null,&value,8,0,0,0) == 8 && value == ~0UL);
+        CHECK(SYS(63,zero,&value,8,0,0,0) == 8 && value == 0);
+    }
+    CHECK(SYS(64,zero,&value,1,0,0,0) == -9);
+    CHECK(SYS(63,null,&value,1,0,0,0) == 0);
+    CHECK(SYS(63,zero,-1,1,0,0,0) == -14);
+    CHECK(SYS(64,null,-1,1,0,0,0) == -14);
+
+    i64 base = SYS(222,0,8192,3,0x22,-1,0);
+    CHECK(base > 0);
+    unsigned char *edge = (unsigned char *)(base + 4096);
+    for (int i = -5; i < 5; i++) edge[i] = 0x7b;
+    CHECK(SYS(226,edge,4096,0,0,0,0) == 0);
+    CHECK(SYS(63,zero,edge-4,8,0,0,0) == -14);
+    CHECK(SYS(64,null,edge-4,8,0,0,0) == -14);
+    CHECK(SYS(226,edge,4096,1,0,0,0) == 0);
+    CHECK(SYS(63,zero,edge-4,8,0,0,0) == -14);
+    CHECK(SYS(64,null,edge-4,8,0,0,0) == 8);
+    for (int i = -5; i < 5; i++) CHECK(edge[i] == 0x7b);
+    CHECK(SYS(226,edge,4096,3,0,0,0) == 0);
+    CHECK(SYS(63,zero,edge-4,8,0,0,0) == 8);
+    for (int i = -4; i < 4; i++) CHECK(edge[i] == 0);
+    CHECK(edge[-5] == 0x7b && edge[4] == 0x7b);
+    CHECK(SYS(215,base,8192,0,0,0,0) == 0);
+
+    // The child uses inherited dups on a shared page. Its closes must
+    // not invalidate the parent's descriptors or hide the shared write.
+    i64 z = SYS(23,zero,0,0,0,0,0), n = SYS(23,null,0,0,0,0,0);
+    CHECK(z >= 0 && n >= 0);
+    CHECK(SYS(57,zero,0,0,0,0,0) == 0 && SYS(57,null,0,0,0,0,0) == 0);
+    i64 addr = SYS(222,0,4096,3,0x21,-1,0);
+    CHECK(addr > 0);
+    volatile unsigned long *shared = (volatile unsigned long *)addr;
+    *shared = ~0UL;
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(SYS(64,n,shared,8,0,0,0) == 8 && *shared == ~0UL);
+        CHECK(SYS(63,z,shared,8,0,0,0) == 8 && *shared == 0);
+        CHECK(SYS(57,z,0,0,0,0,0) == 0 && SYS(57,n,0,0,0,0,0) == 0);
+        quit(0);
+    }
+    reap(pid);
+    CHECK(*shared == 0);
+    value = ~0UL;
+    CHECK(SYS(64,n,&value,8,0,0,0) == 8 && value == ~0UL);
+    CHECK(SYS(63,z,&value,8,0,0,0) == 8 && value == 0);
+    CHECK(SYS(57,z,0,0,0,0,0) == 0 && SYS(57,n,0,0,0,0,0) == 0);
+    CHECK(SYS(215,addr,4096,0,0,0,0) == 0);
+    SAY(ARCH " memory device permissions and inherited dups passed\n");
+}
+
 void _start(void) {
     i64 self = SYS(172,0,0,0,0,0,0), parent = SYS(173,0,0,0,0,0,0);
     CHECK(self > 0 && parent > 0 && self != parent);
@@ -288,6 +349,7 @@ void _start(void) {
     CHECK(SYS(172,0,0,0,0,0,0) == self);
     files();
     transfers();
+    devices();
 #ifdef __riscv
     registers(self);
     sleeps(self, parent);

@@ -12372,6 +12372,56 @@ fn inline_memory_devices_preserve_access_mode_and_eof() {
 }
 
 #[test]
+fn memory_devices_fall_back_while_watched() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.attach_rtc(&mut fs, || None).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, $args)
+        };
+    }
+    HostUser::store(8, b"/dev/zero\0").unwrap();
+    HostUser::store(32, b"/dev/null\0").unwrap();
+    assert_eq!(call!(56, [cwd, 8, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(56, [cwd, 32, 1, 0, 0, 0]), 4);
+
+    // Check each gate independently with real device fds. A regular file
+    // would decline the fast path even if the listener check disappeared.
+    for fan in [false, true] {
+        let mut buf = [0x7b; 4];
+        assert!(files.resident_device_io(3, &mut buf, false));
+        assert!(files.resident_device_io(4, &mut buf, true));
+        if fan {
+            assert_eq!(call!(262, [2, 0, 0, 0, 0, 0]), 5);
+            assert_eq!(call!(263, [5, 1, 1, cwd, 8, 0]), 0);
+            assert_eq!(call!(263, [5, 1, 2, cwd, 32, 0]), 0);
+        } else {
+            assert_eq!(call!(26, [0o4000, 0, 0, 0, 0, 0]), 5);
+            assert!(call!(27, [5, 8, 1, 0, 0, 0]) > 0);
+            assert!(call!(27, [5, 32, 2, 0, 0, 0]) > 0);
+        }
+        buf.fill(0x7b);
+        assert!(!files.resident_device_io(3, &mut buf, false));
+        assert!(!files.resident_device_io(4, &mut buf, true));
+        assert_eq!(buf, [0x7b; 4]);
+        HostUser::store(128, &buf).unwrap();
+        assert_eq!(call!(64, [4, 128, 4, 0, 0, 0]), 4);
+        USER.with_borrow(|u| assert_eq!(&u[128..132], &buf));
+        assert_eq!(call!(63, [3, 128, 4, 0, 0, 0]), 4);
+        USER.with_borrow(|u| assert_eq!(&u[128..132], &[0; 4]));
+        assert_eq!(call!(57, [5, 0, 0, 0, 0, 0]), 0);
+        assert!(files.resident_device_io(3, &mut buf, false));
+        assert!(files.resident_device_io(4, &mut buf, true));
+        assert_eq!(buf, [0; 4]);
+    }
+}
+
+#[test]
 fn resident_statx_and_ready_sets_track_live_file_descriptions() {
     use vfs::User;
     let mut image = sample();
