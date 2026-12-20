@@ -166,7 +166,9 @@ impl FileState {
         now: (i64, u32),
     ) -> Option<usize> {
         const ALLOWED: usize = 3 | O_CREAT | O_EXCL | O_TRUNC | O_LARGEFILE | O_CLOEXEC;
+        let read_only = op == 56 && flags & !(O_LARGEFILE | O_CLOEXEC) == 0;
         match op {
+            56 if read_only => (),
             56 if flags & O_CREAT != 0 && flags & !ALLOWED == 0 && flags & 3 != 3 => (),
             35 if flags == 0 => (),
             _ => return None,
@@ -175,6 +177,40 @@ impl FileState {
             return None;
         }
         let (dir, name) = window.parent(self, dirfd, path)?;
+        if read_only {
+            // The window requires a RAM parent, no synthetic leaf, mounts,
+            // leases or observers. Recheck search and read permissions on
+            // each call. Symlinks and special nodes need the full resolver.
+            self.search(dir.meta, Access::Filesystem).ok()?;
+            if self.is_cgroup(dir.inode) {
+                return None;
+            }
+            // As in open_path, a full descriptor table precedes ENOENT.
+            let fd = self.next_open_fd::<U>().ok()?;
+            let meta = {
+                let ram = self.ram.borrow();
+                let Some(ino) = ram.child(dir.inode, name) else {
+                    return Some(ENOENT as usize);
+                };
+                ram.metadata(ino).ok()?
+            };
+            if !meta.is_file() || self.is_cgroup(meta.inode) {
+                return None;
+            }
+            self.require(meta, Access::Filesystem, 4).ok()?;
+            self.install_open_node(
+                fd,
+                Located {
+                    meta,
+                    mount: dir.mount,
+                },
+                flags,
+                false,
+                false,
+                OpenName::from_parts(dir.inode, name),
+            );
+            return Some(fd);
+        }
         self.check_mount_write(dir.mount).ok()?;
         self.check_writable_parent(dir.inode, true).ok()?;
         self.require(dir.meta, Access::Filesystem, 3).ok()?;

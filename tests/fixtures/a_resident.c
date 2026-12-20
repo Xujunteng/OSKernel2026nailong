@@ -190,7 +190,13 @@ static void path_window(void) {
         int fd = SYS(56, -100, name, 0302, 0600, 0, 0);
         CHECK(fd >= 3);
         close_fd(fd);
+        fd = SYS(56, -100, name, 02000000, 0, 0, 0);
+        CHECK(fd >= 3);
+        CHECK(SYS(25, fd, 1, 0, 0, 0, 0) == 1); // F_GETFD, FD_CLOEXEC
+        CHECK(SYS(64, fd, name, 1, 0, 0, 0) == -9);
+        close_fd(fd);
         CHECK(!SYS(35, -100, name, 0, 0, 0, 0));
+        CHECK(SYS(56, -100, name, 0, 0, 0, 0) == -2);
     }
     int fd = SYS(56, -100, names[0], 0302, 0600, 0, 0);
     CHECK(fd >= 3);
