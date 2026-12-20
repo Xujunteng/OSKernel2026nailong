@@ -367,9 +367,23 @@ pub(crate) fn sync_current_memcg() {
     }
 }
 
+fn socket_lookup(token: usize) -> impl Fn(usize, usize, bool) -> Option<*mut u8> {
+    move |p, n, write| {
+        let access = if write {
+            UserAccess::Write
+        } else {
+            UserAccess::Read
+        };
+        mm::socket_fragment(token, p, n, access)
+    }
+}
+
 pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
     with_process_files(|files| {
-        Ok(files.resident_socket_io::<UserMemory>(id, args, UserMemory::independent_ram_buffer))
+        let token = current_user_token();
+        // SAFETY: Supervisor entry on the single hart.
+        // No user execution or address-space edits in this VFS operation.
+        Ok(unsafe { files.resident_socket_io(id, args, socket_lookup(token)) })
     })
     .ok()?
 }
@@ -776,6 +790,23 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             let before = files.pipe_generation();
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
+            }
+            if matches!(id, 206 | 207)
+                && args[4] != 0
+                && (1..=crate::config::PAGE_SIZE).contains(&args[2])
+            {
+                // SAFETY: the current root cannot change until this attempt
+                // has returned and released the file and network borrows.
+                if let Some(done) = unsafe {
+                    files.addressed_datagram(
+                        id,
+                        args,
+                        expected,
+                        socket_lookup(current_user_token()),
+                    )
+                } {
+                    return Ok((done, before, files.pipe_generation()));
+                }
             }
             let attempt = if id == 243 {
                 files.receive_many::<UserMemory>(

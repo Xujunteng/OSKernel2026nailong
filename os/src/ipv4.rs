@@ -32,6 +32,10 @@ const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
 const WILDCARD: [u8; 4] = [0; 4];
 const UDP_MAX: usize = 65_535 - 20 - 8;
+// Datagram length and aggregate receive credit are different limits.
+// Allow an unconfigured receiver one additional full datagram. Sender,
+// explicit socket limits, packet count and the shared memory cap stay fixed.
+const UDP_DEFAULT_RX: usize = 2 * UDP_MAX;
 const WIRE_MAX: usize = 1500 - 20 - 8;
 const WIRE_PACKETS: usize = 8;
 const WIRE_BUFFER: usize = 2 * WIRE_MAX;
@@ -358,7 +362,10 @@ impl Network {
             local: UNBOUND,
             peer: None,
             reuse_address: false,
-            buffers: BufferSizes::new(UDP_MAX),
+            buffers: BufferSizes {
+                rx: UDP_DEFAULT_RX,
+                tx: UDP_MAX,
+            },
             groups: Memberships::default(),
             received: udp_rx::Queue::default(),
             last_wire_poll: None,

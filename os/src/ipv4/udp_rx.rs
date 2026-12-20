@@ -35,6 +35,12 @@ pub(super) struct Payloads {
 }
 
 impl Payloads {
+    // Account buddy block sizes, like Queue::push. Idle buffers can
+    // already be trimmed, so only unconsumed packets reduce this credit.
+    fn room_for(&self, bytes: usize, count: usize) -> bool {
+        count * allocation(bytes) <= MAX_STORAGE - self.queued
+    }
+
     fn trim(&mut self) {
         self.spare.clear();
         self.idle = 0;
@@ -42,7 +48,9 @@ impl Payloads {
 
     pub(super) fn close(&mut self, queue: &Queue, last: bool) {
         self.queued -= queue.storage();
-        if last {
+        // Drop burst capacity on close, even with unrelated sockets
+        // still open. Queued packets are charged separately throughout.
+        if last || self.idle > MAX_STORAGE / 4 {
             self.trim();
         }
     }
@@ -62,14 +70,33 @@ impl Payloads {
         Ok(data)
     }
 
+    // A tiny idle packet can prevent a much larger buffer from fitting
+    // even when the cache already holds almost enough free space. Only
+    // replace a strictly smaller spare if that one swap is sufficient.
+    fn reserve_idle(&mut self, bytes: usize) -> bool {
+        // Retain at most three quarters of this pool and never more
+        // than the previous RV allowance. No storage is preallocated.
+        let limit = (MAX_STORAGE / 4 * 3).min(512 * 1024);
+        if bytes > limit {
+            return false;
+        }
+        if self.idle + bytes > limit {
+            let needed = self.idle + bytes - limit;
+            let Some(i) = self.spare.iter().position(|old| {
+                let charge = allocation(old.capacity());
+                charge >= needed && charge < bytes
+            }) else {
+                return false;
+            };
+            self.idle -= allocation(self.spare.swap_remove(i).capacity());
+        }
+        self.spare.len() < MAX_PACKETS && self.spare.try_reserve(1).is_ok()
+    }
+
     fn recycle(&mut self, data: Vec<u8>) {
         let bytes = allocation(data.capacity());
         self.queued -= bytes;
-        if bytes != 0
-            && self.idle + bytes <= MAX_STORAGE / 4
-            && self.spare.len() < MAX_PACKETS
-            && self.spare.try_reserve(1).is_ok()
-        {
+        if bytes != 0 && self.reserve_idle(bytes) {
             self.idle += bytes;
             self.spare.push(data);
         }
@@ -170,9 +197,12 @@ impl Socket {
             // on the existing bounded network tick.
             sent.readable.get_or_insert(self.id);
         }
-        // A single large datagram may already fill the receive queue.
+        // Yield before the next comparable datagram would encounter either
+        // the socket limit or aggregate pressure across parallel receivers.
         if self.id != sender
-            && (queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx)
+            && (queue.packets.len() == MAX_PACKETS
+                || queue.bytes + sent.bytes > self.buffers.rx
+                || !storage.room_for(sent.bytes, 1))
         {
             sent.pressure = true;
             note_pressure();
@@ -352,7 +382,11 @@ pub(crate) fn push_resident(
     let target = recipient(&mut n.descriptors, to, peer)?;
     let queue = &mut target.received;
     let limit = target.buffers.rx;
-    if queue.is_empty() || queue.packets.len() + 1 >= MAX_PACKETS || queue.bytes + 2 * len > limit {
+    if queue.is_empty()
+        || queue.packets.len() + 1 >= MAX_PACKETS
+        || queue.bytes + 2 * len > limit
+        || !n.udp_storage.room_for(len, 2)
+    {
         return None;
     }
     let mut data = n.udp_storage.take(len).ok()?;

@@ -1709,21 +1709,22 @@ pub(super) fn independent_ram_buffer(ptr: usize, len: usize) -> bool {
 
 // The short PLV3 return path may copy anonymous pages that won't require
 // allocation, COW, a file lookup or a TLB update in chunk(). Never fault here.
-pub(super) fn resident_anon(va: usize, write: bool) -> bool {
+pub(super) fn resident_anon(va: usize, write: bool) -> Option<*mut u8> {
     with_vm(|vm| {
         let task = vm.active;
         let required = if write { 2 } else { 1 };
-        if vm.layouts[task]
-            .page_prot(va)
-            .is_none_or(|prot| prot & required == 0)
-        {
-            return false;
+        if vm.layouts[task].page_prot(va)? & required == 0 {
+            return None;
         }
-        match vm.pages[task].get((va - BASE) / PAGE) {
-            Backing::Anon(id) => !write || vm.refs.users(id) == 1,
-            Backing::Zero => !write,
-            _ => false,
+        let backing = vm.pages[task].get((va - BASE) / PAGE);
+        match backing {
+            Backing::Anon(id) if !write || vm.refs.users(id) == 1 => {}
+            Backing::Zero if !write => {}
+            _ => return None,
         }
+        let address = backing.address(&vm.refs)?;
+        // SAFETY: the frame remains owned by this VM throughout the copy.
+        Some(unsafe { address.as_ptr().add(va % PAGE) })
     })
 }
 

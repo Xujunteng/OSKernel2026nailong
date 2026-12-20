@@ -59,6 +59,29 @@ pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -
     Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
 }
 
+/// One resident socket fragment, valid only on the stopped, owning hart.
+/// A deferred or read-only COW page takes the ordinary fault-capable path.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn socket_fragment(
+    token: usize,
+    ptr: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<*mut u8> {
+    use crate::config::PAGE_SIZE;
+    let va = VirtAddr::from(ptr);
+    if len == 0 || len > PAGE_SIZE - va.page_offset() {
+        return None;
+    }
+    user_buffer::user_buffer_end(ptr, len)?;
+    let leaf = PageTable::from_token(token).translate(va.floor())?;
+    if !access.allows(leaf.flags().bits()) {
+        return None;
+    }
+    let page: PhysAddr = leaf.ppn().into();
+    Some((usize::from(page) + va.page_offset()) as *mut u8)
+}
+
 /// Direct file I/O must not resolve deferred file pages or write faults
 /// under a borrow of the file cache. Inspect permissions without changing PTEs.
 #[cfg(feature = "disk-suite")]

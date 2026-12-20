@@ -12,6 +12,9 @@ use alloc::vec::Vec;
 #[derive(Default)]
 pub(super) struct Delivery {
     peer: Option<SocketId>,
+    // Avoid a scheduling round trip on the first reply of a new connection.
+    #[cfg(target_arch = "loongarch64")]
+    consumed: bool,
     queue: Option<tcp::SocketBuffer<'static>>,
 }
 
@@ -98,6 +101,10 @@ impl Delivery {
         if !peek {
             let blocked = q.is_full();
             q.dequeue_allocated(done);
+            #[cfg(target_arch = "loongarch64")]
+            {
+                self.consumed |= done != 0;
+            }
             if q.is_empty() {
                 q.clear();
             }
@@ -108,6 +115,22 @@ impl Delivery {
         }
         Some(Ok(done))
     }
+}
+
+// A successful write on the single hart can wake a waiting reader
+// immediately if this write alone made the return queue readable.
+// Socket IDs remain stable across descriptor reuse and table moves.
+#[cfg(target_arch = "loongarch64")]
+pub(crate) fn reply_reader(id: SocketId, written: usize) -> Option<SocketId> {
+    super::with(|n| {
+        let i = n.tcp_index(id).ok()?;
+        let j = n.local_peer(i)?;
+        let peer = &n.tcp.entries[j];
+        (n.tcp.entries[i].local_stream.consumed
+            && peer.local_stream.consumed
+            && peer.local_stream.queue.as_ref()?.len() == written)
+            .then_some(peer.id)
+    })
 }
 
 impl Network {
@@ -233,6 +256,54 @@ impl Network {
                 .is_some_and(|q| q.len() > bytes)
         })
     }
+}
+
+/// A full, contiguous read from an accepted local stream can validate
+/// the destination as part of the copy. If the peer already filled the
+/// remaining send credit too, a second checked copy can drain that tail.
+/// A fault there leaves the tail queued and returns the committed prefix.
+pub(crate) fn recv_queued(
+    id: SocketId,
+    requested: usize,
+    mut store: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Option<Result<usize>> {
+    // An ordinary ring can cover small reads. Avoid a second table
+    // lookup on short request/reply traffic and empty initial reads.
+    if requested <= super::MAX_RING {
+        return None;
+    }
+    let mut net = super::super::NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let i = n.tcp_index(id).ok()?;
+    let entry = &n.tcp.entries[i];
+    let Phase::Stream(h) = entry.phase else {
+        return None;
+    };
+    if h.device != Device::Local
+        || entry.read_shut
+        || entry.buffers.rx <= super::MAX_RING
+        || n.sock(h).state() != State::Established
+        || n.tcp.burst.as_ref().is_some_and(|b| b.pending)
+    {
+        return None;
+    }
+    let first = requested.min(entry.buffers.rx);
+    let q = entry.local_stream.queue.as_ref()?;
+    if first == 0 || q.get_allocated(0, first).len() != first {
+        return None;
+    }
+    let extra = requested.min(q.len()) - first;
+    let stream = &mut n.tcp.entries[i].local_stream;
+    let done = stream.receive(first, false, &mut store)?;
+    Some(done.map(|count| {
+        if extra == 0 {
+            return count;
+        }
+        let more = stream.receive(extra, false, &mut |offset, bytes| {
+            store(count + offset, bytes)
+        });
+        count + more.and_then(Result::ok).unwrap_or(0)
+    }))
 }
 
 // No pump, ring resize, waiter wakeup or voluntary yield while running on

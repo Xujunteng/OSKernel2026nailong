@@ -7,12 +7,13 @@ pub(super) enum Step {
     Complete,
     Yield,
     Blocked,
+    Reply(crate::ipv4::SocketId),
     Datagram(crate::ipv4::udp::Sent),
     Batch(alloc::vec::Vec<crate::ipv4::udp::Sent>),
 }
 
 impl super::Tasks<'_> {
-    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) -> bool {
+    pub(super) fn wake_socket_readers(&mut self, receiver: crate::ipv4::SocketId) -> bool {
         let mut woke = false;
         for slot in self.used_slots() {
             let task = &mut self.slots[slot];
@@ -100,12 +101,29 @@ impl Task {
                 self.receive_batch = None;
             }
             result
+        } else if matches!(call, 206 | 207)
+            && args[4] != 0
+            // SAFETY: PLV3 is stopped and this task's mappings are pinned.
+            // A blocking result saves the socket ID, never a page pointer.
+            && let Some(done) = unsafe {
+                files.addressed_datagram(call, args, expected, super::socket_buffer)
+            }
+        {
+            done
         } else {
             files.socket_call::<UserMemory>(call, args, expected)
         };
         match result {
             Ok(None) => return None,
-            Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::Done(n))) => {
+                self.complete_syscall(n as isize);
+                if matches!(call, 64 | 66 | 206 | 211)
+                    && (1..=4096).contains(&n)
+                    && let Some(receiver) = files.reply_reader(args[0], n)
+                {
+                    return Some(Step::Reply(receiver));
+                }
+            }
             Ok(Some(Attempt::Yield(n))) => {
                 self.complete_syscall(n as isize);
                 return Some(Step::Yield);
