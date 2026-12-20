@@ -67,21 +67,12 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
-// Recheck both pages of an unaligned short buffer before moving any
-// bytes. A miss leaves the call for the ordinary fault-capable path.
-fn socket_buffer(ptr: usize, len: usize, write: bool) -> bool {
-    let Some(end) = ptr.checked_add(len) else {
-        return false;
-    };
-    let mut pos = ptr;
-    while pos < end {
-        let n = (PAGE_SIZE - pos % PAGE_SIZE).min(end - pos);
-        if resident(pos, n, write).is_none() && !suite_vm::resident_anon(pos, write) {
-            return false;
-        }
-        pos += n;
+// Only an already backed fragment can participate in inline socket I/O.
+fn socket_buffer(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    if len == 0 || len > PAGE_SIZE - ptr % PAGE_SIZE {
+        return None;
     }
-    true
+    resident(ptr, len, write).or_else(|| suite_vm::resident_anon(ptr, write))
 }
 
 #[inline]
@@ -2047,7 +2038,9 @@ pub(super) fn run(
                         op @ (206 | 207)
                             if task.socket_wait.is_none() && task.receive_batch.is_none() =>
                         {
-                            fs.descriptors.resident_socket_io::<UserMemory>(
+                            // The active VM stays pinned until this synchronous
+                            // call returns to the dispatch loop.
+                            fs.descriptors.resident_socket_io(
                                 op,
                                 ctx.regs[4..10].try_into().ok()?,
                                 socket_buffer,
@@ -2221,7 +2214,7 @@ pub(super) fn run(
                     let mut pressure = false;
                     for sent in datagrams {
                         if let Some(receiver) = sent.readable {
-                            tasks.wake_udp_readers(receiver);
+                            tasks.wake_socket_readers(receiver);
                         }
                         pressure |= sent.pressure;
                     }
@@ -2230,11 +2223,20 @@ pub(super) fn run(
                     }
                     tasks.slots[active].scheduling.at_tail();
                 }
+                socket::Step::Reply(receiver) => {
+                    if !tasks.wake_socket_readers(receiver)
+                        || tasks.slots[active].scheduling.priority != 0
+                    {
+                        continue;
+                    }
+                }
                 socket::Step::Datagram(sent) => {
                     // Always wake actual readers. A reply that woke a blocked
                     // reader may reschedule before the sender blocks on the
                     // next request. One-way traffic can keep filling the FIFO.
-                    let woke = sent.readable.is_some_and(|id| tasks.wake_udp_readers(id));
+                    let woke = sent
+                        .readable
+                        .is_some_and(|id| tasks.wake_socket_readers(id));
                     if sent.pressure {
                         tasks.slots[active].scheduling.at_tail();
                     } else if !sent.reply || !woke || tasks.slots[active].scheduling.priority != 0 {

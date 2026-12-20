@@ -95,6 +95,16 @@ RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `soc
 
 同日，B 在团队已有的 RV 和 LA 短系统调用路径中接入本机 TCP、UDP 连续收发。仅复用已验证的驻留页和原收发队列，保留页故障、唤醒和背压处理。LA 对本机 UDP 的相邻反向传递记录一次调度提示，沿用既有 Socket 身份及阻塞读者唤醒，不改变调度优先级。使用 Codex 辅助编写实现和回归用例，沿用 GPL-3.0-only，未增加外部依赖。
 
+2026-12-20，B 在团队已有 smoltcp 协议栈和本机有界接收队列上使用 Codex 辅助，为 RV 和 LA 的标量读实现受检查前缀与后续分段拷贝。LA 在连接双方都曾实际读过数据、短写令队列变为可读时沿用团队 UDP 读者的唤醒方式，以配对的 Socket ID 匹配实际等待者，继续由原调度器选取任务。设计对照了[啥队的用户缓冲复制](https://gitlab.eduxiji.net/T2026104869913069/os-project/-/blob/f21a14a488b30c13d62a1149d024d3627078b4aa/kernel/linux_socket.c#L331)和[cips-1 的环形队列](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/kernel/loopback.c)。未引入外队代码或新依赖。
+
+同日，B 对照 [cips-1 的本机载荷传递](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/kernel/loopback.c)，在单核同步 Socket 读写中复用本次已验证的至多两段用户页地址。RV 带地址的普通 UDP 收发在等待重试时重新验证描述符和页面。借鉴按接收队列字节计费的做法，将 UDP 单包上限与未设置缓冲区时的接收配额分开，默认接收配额从一个最大报文扩大到两个，按现有伙伴块计费，在多队列接近共享存储上限时及时通知调度。两项均为团队在 Codex 辅助下独立编写，沿用 GPL-3.0-only，未修改依赖或移入外队源码。
+
+同日，B 用 Codex 辅助将本队 RV 带地址 UDP 的普通系统调用页检查复用于 LA。继续使用各自的地址翻译，重试时重新核对端点与所有页，保留原有唤醒和超时处理。无新增依赖。
+
+同日，B 用 Codex 辅助对本队 UDP 载荷回收做独立调整。仅当移除一个更小的空闲块就能放下刚刚消费完的报文时才替换。数据交给新接收者以前仍须完整覆盖，套接字配额、全局上限与包数不变。无新增依赖。
+
+同日，B 用 Codex 辅助依据本队诊断调整 UDP 的空闲块保留量。排队与空闲仍合计限于 LA 512 KiB、RV 2 MiB。仅提高 LA 活跃期可保留的空闲量至 384 KiB，任一 UDP 套接字关闭时清理超过原上限的空闲集合，最后关闭时全部清理。无新增依赖。
+
 LA 本机 IP 设备沿用 [smoltcp 0.12.0 的回环设备](vendor/smoltcp/src/phy/loopback.rs)及其 Device、TxToken、RxToken 接口（0BSD）。仅在原分配块有余量时将大报文起点错开一页，避免收发环与报文缓冲的地址转换缓存冲突。定位时对照本地 QEMU 9.2.1 的 [tlb_index](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/accel/tcg/cputlb.c) 及[默认缓存配置](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/include/exec/cpu-defs.h)。未移植 QEMU 代码。延续本队 GPL-3.0-only，未修改依赖、外部网卡路径、原盘或判分器。
 
 为核对只读 TCP_MAXSEG 与 TCP_CONGESTION 的职责，查阅了[别急我在自旋队的套接字选项分发](https://gitlab.eduxiji.net/T2026106999912729/oskernel2026-spin/-/blob/32eaebfce521028e0b0289a5561378072c8c83d2/os/src/syscall/net.rs)。仅对照接口边界，没有移植外部代码。网卡对端的协商值未由当前依赖公开，继续报告不支持。

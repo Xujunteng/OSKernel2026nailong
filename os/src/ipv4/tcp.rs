@@ -25,7 +25,9 @@ pub(crate) fn local_progress() -> usize {
 
 #[path = "tcp/local.rs"]
 mod local;
-pub(crate) use local::resident_stream;
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use local::reply_reader;
+pub(crate) use local::{recv_queued, resident_stream};
 
 const RING: usize = 8192;
 const MAX_RING: usize = 32 * 1024;
