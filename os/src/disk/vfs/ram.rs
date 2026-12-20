@@ -63,8 +63,8 @@ const PAGE_COUNT: usize = if cfg!(any(target_arch = "riscv64", target_arch = "lo
 const PIPE_RESERVE: usize = u16::BITS as usize;
 const _: () = assert!(PAGE_COUNT + PIPE_RESERVE <= u32::MAX as usize);
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
-// Leave room for both implicit directory links in a 16-bit nlink.
-pub(super) const SLOTS: usize = u16::MAX as usize - 1;
+// Capacity is a namespace limit, not a count of preallocated file pages.
+pub(super) const SLOTS: usize = 1 << 18;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
@@ -104,7 +104,7 @@ impl FilePages {
         }
     }
 
-    fn available_extra(&self) -> usize {
+    fn available_extra() -> usize {
         #[cfg(target_arch = "riscv64")]
         {
             // Preserve space for VM faults, page tables and fork while RAM
@@ -123,7 +123,7 @@ impl FilePages {
     fn allocate(&mut self, slot: usize, clear: bool) -> Result<()> {
         #[cfg(target_arch = "riscv64")]
         if slot >= RESERVED_PAGES {
-            if self.available_extra() == 0 {
+            if FilePages::available_extra() == 0 {
                 return Err(ENOSPC);
             }
             self.extra[slot - RESERVED_PAGES] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
@@ -278,7 +278,7 @@ impl PagePool {
     fn available(&self) -> usize {
         let reserved = self.reserved_free();
         reserved
-            + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
+            + (PAGE_COUNT - self.used - reserved).min(FilePages::available_extra())
             + self.clean_count()
     }
 
@@ -449,8 +449,8 @@ struct XattrEntry {
     value: Vec<u8>,
 }
 
-const HASH_BUCKETS: usize = SLOTS.next_power_of_two();
-const NO_NODE: u16 = u16::MAX;
+const HASH_BUCKETS: usize = SLOTS / 2;
+const NO_NODE: u32 = u32::MAX;
 
 fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
     let mut hash = 0x811c_9dc5u32 ^ parent;
@@ -476,8 +476,9 @@ struct Node {
     links: u16,
     // Aliases share inodes, so SLOTS only bounds subdirectories. Each
     // of at most SLOTS nodes has at most u16::MAX names.
-    live_children: u32,
-    linked_subdirs: u16,
+    live_children: u64,
+    linked_subdirs: u32,
+    hash_next: u32,
     uid: u32,
     gid: u32,
     rdev: u32,
@@ -500,15 +501,15 @@ fn hard_links_do_not_make_a_large_parent_appear_empty() {
     for _ in 0..3 {
         dir.adjust_counts(1, 0);
     }
-    assert_eq!(u64::from(dir.live_children), 65_536);
+    assert_eq!(dir.live_children, 65_536);
     dir.adjust_counts(-3, 0);
     assert_eq!(dir.live_children, 65_533);
 }
 
 impl Node {
     fn adjust_counts(&mut self, entries: i32, subdirs: i32) {
-        self.live_children = self.live_children.wrapping_add_signed(entries);
-        self.linked_subdirs = self.linked_subdirs.wrapping_add_signed(subdirs as i16);
+        self.live_children = self.live_children.wrapping_add_signed(i64::from(entries));
+        self.linked_subdirs = self.linked_subdirs.wrapping_add_signed(subdirs);
     }
 
     const EMPTY: Self = Self {
@@ -526,6 +527,7 @@ impl Node {
         links: 0,
         live_children: 0,
         linked_subdirs: 0,
+        hash_next: NO_NODE,
         uid: 0,
         gid: 0,
         rdev: 0,
@@ -693,31 +695,127 @@ struct MountLimit {
 }
 
 // Keep inode numbers stable without allocating the entire file table in the ELF.
-// Chunks never grow after their initial allocation. Vacant entries retain their
-// generation until the suite resets, including holes below the high-water mark.
-const CHUNK: usize = 64;
+// Keep the low-memory boot path heap-backed. Large namespaces borrow
+// individual, non-contiguous pages from the same guarded source as file
+// contents. Slots retain their generation until the next suite reset.
+const CHUNK: usize = 16;
+
+enum NodeChunk {
+    Heap(Vec<Node>),
+    #[cfg(target_arch = "riscv64")]
+    Page(crate::mm::FrameTracker),
+    #[cfg(target_arch = "loongarch64")]
+    Page(usize),
+}
+
+impl NodeChunk {
+    fn new(first: usize) -> Result<Self> {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        if first >= 8192
+            && let Some(chunk) = Self::borrow()
+        {
+            const {
+                assert!(
+                    size_of::<[Node; CHUNK]>() <= BLOCK && BLOCK.is_multiple_of(align_of::<Node>())
+                )
+            };
+            let base = chunk.pointer();
+            // SAFETY: a fresh, exclusive, aligned frame. Initialize all
+            // elements before exposing any reference. No user mapping or
+            // file data can use the same loan until this chunk is dropped.
+            for i in 0..CHUNK {
+                unsafe { base.add(i).write(Node::EMPTY) };
+            }
+            return Ok(chunk);
+        }
+
+        // Preserve the old capacity without a high bank. Do not exhaust
+        // the kernel heap if VM pressure prevents a new loan.
+        if first >= 65_536 && cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+            return Err(ENOSPC);
+        }
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(CHUNK).map_err(|_| ENOSPC)?;
+        nodes.resize_with(CHUNK, || Node::EMPTY);
+        Ok(Self::Heap(nodes))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn borrow() -> Option<Self> {
+        if FilePages::available_extra() == 0 {
+            return None;
+        }
+        crate::mm::frame_alloc().map(Self::Page)
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn borrow() -> Option<Self> {
+        crate::la_user_cpu::image_pool::borrow_file_page().map(Self::Page)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    fn pointer(&self) -> *mut Node {
+        let addr = match self {
+            Self::Heap(_) => unreachable!(),
+            #[cfg(target_arch = "riscv64")]
+            Self::Page(frame) => crate::mm::PhysAddr::from(frame.ppn).0,
+            #[cfg(target_arch = "loongarch64")]
+            Self::Page(addr) => *addr,
+        };
+        core::ptr::with_exposed_provenance_mut(addr)
+    }
+
+    fn nodes(&self) -> &[Node] {
+        match self {
+            Self::Heap(v) => v,
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            // SAFETY: new initialized this extent and self owns the loan.
+            Self::Page(_) => unsafe { core::slice::from_raw_parts(self.pointer(), CHUNK) },
+        }
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        match self {
+            Self::Heap(v) => v,
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            // SAFETY: same extent as nodes(), now exclusively borrowed.
+            Self::Page(_) => unsafe { core::slice::from_raw_parts_mut(self.pointer(), CHUNK) },
+        }
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Drop for NodeChunk {
+    fn drop(&mut self) {
+        if let Self::Page(_) = self {
+            // SAFETY: destroy the initialized nodes exactly once before
+            // returning the page. RV's FrameTracker drops automatically.
+            unsafe {
+                core::ptr::drop_in_place(self.pointer().cast::<[Node; CHUNK]>());
+                #[cfg(target_arch = "loongarch64")]
+                crate::la_user_cpu::image_pool::return_file_page(self.pointer() as usize);
+            }
+        }
+    }
+}
+
 struct Nodes {
-    chunks: [Vec<Node>; SLOTS.div_ceil(CHUNK)],
+    chunks: Vec<NodeChunk>,
 }
 
 impl Nodes {
     const fn new() -> Self {
-        Self {
-            chunks: [const { Vec::new() }; SLOTS.div_ceil(CHUNK)],
-        }
+        Self { chunks: Vec::new() }
     }
 
     fn reserve(&mut self, index: usize) -> Result<()> {
         if index >= SLOTS {
             return Err(ENOSPC);
         }
-        let chunk = &mut self.chunks[index / CHUNK];
-        if chunk.len() <= index % CHUNK {
-            debug_assert_eq!(chunk.len(), index % CHUNK);
-            if chunk.is_empty() {
-                chunk.try_reserve_exact(CHUNK).map_err(|_| ENOSPC)?;
-            }
-            chunk.push(Node::EMPTY);
+        if index / CHUNK >= self.chunks.len() {
+            debug_assert_eq!(index, self.chunks.len() * CHUNK);
+            self.chunks.try_reserve(1).map_err(|_| ENOSPC)?;
+            self.chunks.push(NodeChunk::new(index)?);
         }
         Ok(())
     }
@@ -725,14 +823,14 @@ impl Nodes {
     fn iter(&self, end: usize) -> impl Iterator<Item = &Node> {
         self.chunks[..end.div_ceil(CHUNK)]
             .iter()
-            .flatten()
+            .flat_map(NodeChunk::nodes)
             .take(end)
     }
 
     fn iter_mut(&mut self, end: usize) -> impl Iterator<Item = &mut Node> {
         self.chunks[..end.div_ceil(CHUNK)]
             .iter_mut()
-            .flatten()
+            .flat_map(NodeChunk::nodes_mut)
             .take(end)
     }
 
@@ -740,33 +838,68 @@ impl Nodes {
         let (ac, bc) = (a / CHUNK, b / CHUNK);
         if ac == bc {
             return self.chunks[ac]
+                .nodes_mut()
                 .get_disjoint_mut([a % CHUNK, b % CHUNK])
                 .map_err(|_| EINVAL);
         }
         let [left, right] = self.chunks.get_disjoint_mut([ac, bc]).map_err(|_| EINVAL)?;
-        Ok([&mut left[a % CHUNK], &mut right[b % CHUNK]])
+        Ok([
+            &mut left.nodes_mut()[a % CHUNK],
+            &mut right.nodes_mut()[b % CHUNK],
+        ])
     }
 }
 
 impl core::ops::Index<usize> for Nodes {
     type Output = Node;
     fn index(&self, i: usize) -> &Node {
-        &self.chunks[i / CHUNK][i % CHUNK]
+        &self.chunks[i / CHUNK].nodes()[i % CHUNK]
     }
 }
 
 impl core::ops::IndexMut<usize> for Nodes {
     fn index_mut(&mut self, i: usize) -> &mut Node {
-        &mut self.chunks[i / CHUNK][i % CHUNK]
+        &mut self.chunks[i / CHUNK].nodes_mut()[i % CHUNK]
     }
+}
+
+#[cfg(test)]
+#[test]
+fn namespace_slots_straddle_the_old_limit_and_reset() {
+    let mut nodes = Nodes::new();
+    for i in 0..=65_536 {
+        nodes.reserve(i).unwrap();
+        nodes[i].generation = i as u32;
+    }
+    assert_eq!(nodes.iter(65_537).count(), 65_537);
+    let [low, high] = nodes.pair(0, 65_536).unwrap();
+    assert_eq!(low.generation, 0);
+    assert_eq!(high.generation, 65_536);
+    high.generation = 99;
+    assert_eq!(nodes[0].generation, 0);
+    assert_eq!(nodes[65_536].generation, 99);
+    assert_eq!(nodes.reserve(SLOTS), Err(ENOSPC));
+    nodes.chunks.clear();
+    nodes.reserve(0).unwrap();
+    assert_eq!(nodes[0].generation, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn directory_counts_stay_exact_above_16_bits() {
+    let mut dir = Node::EMPTY;
+    dir.adjust_counts(65_536, 65_536);
+    assert_eq!(dir.linked_subdirs, 65_536);
+    dir.adjust_counts(-4, -4);
+    assert_eq!(dir.linked_subdirs, 65_532);
+    assert_eq!(dir.live_children, 65_532);
 }
 
 pub(super) struct Ram {
     nodes: Nodes,
     node_end: usize,
     first_free: usize,
-    buckets: [u16; HASH_BUCKETS],
-    hash_next: [u16; SLOTS],
+    buckets: [u32; HASH_BUCKETS],
     aliases: Vec<Option<Alias>>,
     alias_count: usize,
     mount_limits: [Option<MountLimit>; MAX_MOUNT_LIMITS],
@@ -783,7 +916,6 @@ impl Ram {
             node_end: 0,
             first_free: 0,
             buckets: [NO_NODE; HASH_BUCKETS],
-            hash_next: [NO_NODE; SLOTS],
             aliases: Vec::new(),
             alias_count: 0,
             mount_limits: [None; MAX_MOUNT_LIMITS],
@@ -798,25 +930,25 @@ impl Ram {
         let loc = &self.nodes[index].location;
         debug_assert!(loc.linked);
         let bucket = dentry_bucket(loc.parent, loc.name());
-        self.hash_next[index] = self.buckets[bucket];
-        self.buckets[bucket] = index as u16;
+        self.nodes[index].hash_next = self.buckets[bucket];
+        self.buckets[bucket] = index as u32;
     }
 
     fn index_remove(&mut self, index: usize) {
         let loc = &self.nodes[index].location;
         let bucket = dentry_bucket(loc.parent, loc.name());
-        let target = index as u16;
+        let target = index as u32;
         let mut cursor = self.buckets[bucket];
         let mut prev = NO_NODE;
         while cursor != NO_NODE {
-            let next = self.hash_next[usize::from(cursor)];
+            let next = self.nodes[cursor as usize].hash_next;
             if cursor == target {
                 if prev == NO_NODE {
                     self.buckets[bucket] = next;
                 } else {
-                    self.hash_next[usize::from(prev)] = next;
+                    self.nodes[prev as usize].hash_next = next;
                 }
-                self.hash_next[index] = NO_NODE;
+                self.nodes[index].hash_next = NO_NODE;
                 return;
             }
             prev = cursor;
@@ -832,10 +964,10 @@ impl Ram {
 
     fn rebuild_index(&mut self) {
         self.buckets.fill(NO_NODE);
-        self.hash_next.fill(NO_NODE);
         self.first_free = 0;
         self.alias_count = 0;
         for node in self.nodes.iter_mut(self.node_end) {
+            node.hash_next = NO_NODE;
             node.live_children = 0;
             node.linked_subdirs = 0;
         }
@@ -974,16 +1106,10 @@ impl Ram {
         self.alias_count = 0;
         self.mount_limits.fill(None);
         // Include trimmed chunks, whose vacant slots retain their generations.
-        for chunk in &mut self.nodes.chunks {
-            if chunk.is_empty() {
-                break;
-            }
-            *chunk = Vec::new();
-        }
+        self.nodes.chunks.clear();
         self.node_end = 0;
         self.first_free = 0;
         self.buckets.fill(NO_NODE);
-        self.hash_next.fill(NO_NODE);
     }
 
     const fn inode(index: usize) -> u32 {
@@ -1008,12 +1134,12 @@ impl Ram {
     pub(super) fn entry(&self, parent: u32, name: &[u8]) -> Option<Entry> {
         let mut cursor = self.buckets[dentry_bucket(parent, name)];
         while cursor != NO_NODE {
-            let idx = usize::from(cursor);
+            let idx = cursor as usize;
             let loc = &self.nodes[idx].location;
             if loc.linked && loc.parent == parent && loc.name() == name {
                 return Some(Entry(idx));
             }
-            cursor = self.hash_next[idx];
+            cursor = self.nodes[idx].hash_next;
         }
         if self.alias_count == 0 {
             return None;
@@ -1935,7 +2061,9 @@ impl Ram {
         let node = self.get(inode)?;
         let is_dir = node.mode & 0xf000 == 0x4000;
         let links = if is_dir && node.location.linked {
-            2 + node.linked_subdirs
+            // The shared on-disk metadata ABI has 16-bit links. Keep
+            // the exact count internally even if reporting must saturate.
+            u16::try_from(2 + node.linked_subdirs).unwrap_or(u16::MAX)
         } else {
             node.links
         };
