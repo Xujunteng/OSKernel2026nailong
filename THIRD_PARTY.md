@@ -202,3 +202,7 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 - [青天小老爷的短管道](https://gitlab.eduxiji.net/T2026104869913314/oscontest/-/commit/0f118a5f)和[路径解析](https://gitlab.eduxiji.net/T2026104869913314/oscontest/-/commit/71c70e18)以及 [Gensokyo 的 lmbench 记录](https://gitlab.eduxiji.net/T2026145329913079/gensokyo/-/blob/d8b430bc9a7afc668b631f487d7e521904bf626a/docs/stages/2026-12-14-phase26-lmbench.md)用于定位 IPC 与文件操作成本。
 - [lmbench lat_fs](https://github.com/intel/lmbench/blob/master/src/lat_fs.c)、[lat_sig](https://github.com/intel/lmbench/blob/master/src/lat_sig.c) 和 [QEMU 9.2.1 访存行为](https://github.com/qemu/qemu/blob/v9.2.1/target/riscv/csr.c)用于核实测量边界与地址空间切换成本。原盘复跑方法见[专项记录](docs/a-cyclic-lmbench.md)。
 - [C 的 LA 联合分支实现 f967ef96](https://github.com/Xujunteng/OSKernel2026nailong/commit/f967ef96bbe22be6f1968b02c7949002a3f4889f) 为本仓库团队代码。#130 复用其中的 LSX 上下文保存方式和信号帧布局，在共用的 FrameState 中处理普通投递、常驻投递与返回，另加跨页回退和寄存器逐位校验。
+
+## 短文件生命周期与属性查询
+
+2026-12-21 查阅 [Gensokyo 的 lmbench 优化记录](https://gitlab.eduxiji.net/T2026145329913079/gensokyo/-/blob/764aea4a3cdebbb3afbde1a8aa7b9b257d2cc10c/docs/stages/2026-12-16-phase30-lmbench-sprint-and-latfs-quota.md#L12-26)。参考了在目录查找时保存删除位置、检查配额对吞吐测量影响的思路。在本仓库的 RAM 目录冲突链上独立实现位置检查、单次调用内的复用和回归测试，未引入对方源码、二进制或依赖。对照方法见[双架构复核记录](docs/a-lmbench-file-lifecycle.md)。
