@@ -2136,6 +2136,11 @@ impl FileState {
     }
 
     fn install(&mut self, fd: usize, object: Object, flags: usize) -> usize {
+        let mount = object.inode().map_or(0, |i| self.mount_id(i));
+        self.install_at(fd, object, flags, mount)
+    }
+
+    fn install_at(&mut self, fd: usize, object: Object, flags: usize, mount: u32) -> usize {
         let rel = self.files[self.first_free_file..]
             .iter()
             .position(Option::is_none)
@@ -2144,7 +2149,7 @@ impl FileState {
         self.first_free_file = slot + 1;
         self.open_end = self.open_end.max(slot + 1);
         self.files[slot] = Some(OpenFile {
-            mount: object.inode().map_or(0, |i| self.mount_id(i)),
+            mount,
             object,
             device: None,
             flags: flags & !O_CLOEXEC,
@@ -3868,7 +3873,7 @@ impl FileState {
     }
 
     fn collect_dentry(&mut self, entry: Option<ram::Entry>, inode: u32) {
-        if let Some(entry) = entry.filter(|entry| !self.proc.keeps_dentry(*entry)) {
+        if let Some(entry) = entry.filter(|e| e.is_alias() && !self.proc.keeps_dentry(*e)) {
             let parent = self.ram.borrow_mut().collect_alias(entry);
             if let Some(parent) = parent {
                 self.collect(parent);
@@ -4179,9 +4184,13 @@ impl FileState {
     }
 
     fn check_sticky(&self, parent: Metadata, victim: Metadata) -> Result<()> {
+        self.check_sticky_owner(&parent, victim.uid)
+    }
+
+    fn check_sticky_owner(&self, parent: &Metadata, uid: u32) -> Result<()> {
         if parent.mode & 0o1000 != 0
             && self.credentials.uid.fs != parent.uid
-            && !self.owns_or_capable(victim.uid)
+            && !self.owns_or_capable(uid)
         {
             return Err(-1);
         }
@@ -4319,33 +4328,39 @@ impl FileState {
         if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
         }
-        let entry = self.ram_entry(parent, name)?;
-        self.detach_ram(parent, name, meta, entry, U::realtime())
+        let now = U::realtime();
+        let found = self
+            .ram
+            .borrow()
+            .find(ram::ChildName::new(parent, name))
+            .ok_or(ENOENT)?;
+        self.detach_ram(parent, name, meta.inode, meta.is_directory(), found, now)
     }
 
     fn detach_ram(
         &mut self,
         parent: u32,
         name: &[u8],
-        meta: Metadata,
-        entry: ram::Entry,
+        inode: u32,
+        directory: bool,
+        found: ram::Found,
         now: Option<(i64, u32)>,
     ) -> Result<usize> {
-        let directory = meta.is_directory();
+        let entry = found.entry;
         {
             let mut ram = self.ram.borrow_mut();
-            ram.detach(entry)?;
+            ram.detach_found(found)?;
             ram.touch_times(parent, true, true, now);
         }
         if !self.inotifies.has_watches()
             && !self.fanotifies.has_marks()
             && !self.dnotifies.has_watches()
         {
-            self.collect_dentry(Some(entry), meta.inode);
+            self.collect_dentry(Some(entry), inode);
             return Ok(0);
         }
         self.notify_node_event(
-            meta.inode,
+            inode,
             parent,
             Some(name),
             inotify::IN_DELETE,
@@ -4355,17 +4370,13 @@ impl FileState {
         );
         if !directory {
             // A link-count change addresses the inode watch, without a name.
-            self.notify_node_event(meta.inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
+            self.notify_node_event(inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
         }
-        let remaining_links = self
-            .ram
-            .borrow()
-            .metadata(meta.inode)
-            .map_or(0, |m| m.links);
+        let remaining_links = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
         if remaining_links == 0 {
-            self.notify_delete_self(meta.inode, directory);
+            self.notify_delete_self(inode, directory);
         }
-        self.collect_dentry(Some(entry), meta.inode);
+        self.collect_dentry(Some(entry), inode);
         Ok(0)
     }
 
@@ -4936,7 +4947,7 @@ impl FileState {
                     self.assign_owner(inode, gid);
                     inode
                 } else {
-                    self.create_ram(dir, name, mode, U::realtime())?
+                    self.create_ram(dir, ram::ChildName::new(parent, name), mode, U::realtime())?
                 };
                 resolved_name = OpenName::from_parts(parent, name);
                 (
@@ -5143,12 +5154,12 @@ impl FileState {
     fn create_ram(
         &self,
         dir: Metadata,
-        name: &[u8],
+        name: ram::ChildName<'_>,
         mode: u16,
         now: Option<(i64, u32)>,
     ) -> Result<u32> {
         let (mode, gid) = self.creation(dir, 0o100000 | mode & 0o7777);
-        let inode = self.ram.borrow_mut().add(dir.inode, name, mode, now)?;
+        let inode = self.ram.borrow_mut().add_named(name, mode, now)?;
         self.assign_owner(inode, gid);
         Ok(inode)
     }
@@ -5162,7 +5173,7 @@ impl FileState {
         created: bool,
         resolved_name: OpenName,
     ) {
-        let slot = self.install(fd, Object::Node(file.inode), status);
+        let slot = self.install_at(fd, Object::Node(file.inode), status, file.mount);
         if control && status & 3 != 0 {
             self.cgroups.open(
                 slot,
@@ -5171,7 +5182,6 @@ impl FileState {
             );
         }
         let open = self.files[slot].as_mut().unwrap();
-        open.mount = file.mount;
         open.regular_seek = file.is_file() && !procfs::is_proc(file.inode);
         self.open_names[slot] = resolved_name;
         if created {

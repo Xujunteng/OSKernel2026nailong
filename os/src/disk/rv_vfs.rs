@@ -502,18 +502,16 @@ pub(crate) fn resident_fs(op: usize, args: [usize; 6]) -> Option<usize> {
     if op == 57 {
         return FILES.exclusive_access().resident_close(args[0]);
     }
-    let token = batch.token;
     let ptr = args[1];
     let mut bytes = [0u8; 128];
     let n = bytes
         .len()
         .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
-    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
+    let (src, _) = resident_tlb_slice(batch, ptr, n, UserAccess::Read)?;
     // SAFETY: one checked user page, no switch. Take a snapshot before
     // borrowing the VFS; the source can itself be file-backed.
-    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
-    let end = bytes[..n].iter().position(|&b| b == 0)?;
-    let path = core::str::from_utf8(&bytes[..end]).ok()?;
+    let src = unsafe { core::slice::from_raw_parts(src, n) };
+    let path = super::vfs::PathWindow::snapshot(&mut bytes, src)?;
     let now = sample_vfs_time(false)?;
     FILES
         .exclusive_access()

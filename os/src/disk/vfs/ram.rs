@@ -393,6 +393,10 @@ impl FilePage {
 pub(super) struct Entry(usize);
 
 impl Entry {
+    pub(super) fn is_alias(self) -> bool {
+        self.0 >= SLOTS
+    }
+
     pub(super) fn node(inode: u32) -> Self {
         debug_assert!(inode >= FIRST_INODE);
         Self((inode - FIRST_INODE) as usize)
@@ -473,6 +477,33 @@ fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     (hash as usize) & (HASH_BUCKETS - 1)
+}
+
+/// Hash the component once for lookup and insertion. The key only borrows
+/// the syscall's pathname. It never refers into the mutable inode table.
+#[derive(Clone, Copy)]
+pub(super) struct ChildName<'a> {
+    parent: u32,
+    name: &'a [u8],
+    bucket: usize,
+}
+
+impl<'a> ChildName<'a> {
+    pub(super) fn new(parent: u32, name: &'a [u8]) -> Self {
+        Self {
+            parent,
+            name,
+            bucket: dentry_bucket(parent, name),
+        }
+    }
+}
+
+/// A transient cursor, not an identity. Open files and /proc retain Entry
+/// only. Never carry this across a namespace change or a scheduling point.
+pub(super) struct Found {
+    pub(super) entry: Entry,
+    bucket: usize,
+    previous: u32,
 }
 
 struct Node {
@@ -586,6 +617,11 @@ impl Node {
             if page.logical > logical && (hint == 0 || self.pages[hint - 1].logical < logical) {
                 return Err(hint);
             }
+        } else if hint == self.pages.len() && self.pages.last().is_none_or(|p| p.logical < logical)
+        {
+            // Sequential growth, including the first page. A hole before a
+            // higher logical page still needs the normal sparse lookup.
+            return Err(hint);
         }
         self.page_index(logical)
     }
@@ -918,6 +954,103 @@ fn directory_counts_stay_exact_above_16_bits() {
     assert_eq!(dir.live_children, 65_532);
 }
 
+#[test]
+fn a_single_lookup_removes_exactly_one_collision_or_alias() {
+    // SAFETY: only this test touches this storage and it runs single threaded.
+    static mut POOL: FilePages = FilePages::new();
+    static STORAGE: RamStorage = unsafe { RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    let mut ram = STORAGE.borrow_mut();
+    let keys = ["entry3", "entry2380", "entry10855", "entry19610"]
+        .map(|s| ChildName::new(2, s.as_bytes()));
+    assert!(keys.iter().all(|k| k.bucket == keys[0].bucket));
+    let first_id = ram.add_named(keys[0], 0o100600, None).unwrap();
+    let stale = ram.find(keys[0]).unwrap();
+    let mut ids = keys.map(|key| {
+        Some(if key.name == keys[0].name {
+            first_id
+        } else {
+            ram.add_named(key, 0o100600, None).unwrap()
+        })
+    });
+    // A changed head must never splice out the intervening entries.
+    assert_eq!(ram.detach_found(stale), Err(ENOENT));
+    let first = ids[0].unwrap();
+    ram.link(first, 2, b"alias", None).unwrap();
+    // Middle, head, tail, last. A hard link survives the primary name.
+    for index in [1, 3, 0, 2] {
+        let found = ram.find(keys[index]).unwrap();
+        assert_eq!(ram.entry_inode(found.entry), ids[index].take());
+        ram.detach_found(found).unwrap();
+        for (key, expected) in keys.iter().zip(ids) {
+            assert_eq!(ram.child(key.parent, key.name), expected);
+        }
+        assert_eq!(ram.child(2, b"alias"), Some(first));
+    }
+    let alias = ram.find(ChildName::new(2, b"alias")).unwrap();
+    ram.detach_found(alias).unwrap();
+    assert!(ram.unlinked(first));
+    assert_eq!(ram.child(2, b"alias"), None);
+}
+
+#[test]
+fn gather_into_reused_pages_keeps_holes_zero_and_accounts_for_short_writes() {
+    // SAFETY: no other test uses this backing store.
+    static mut POOL: FilePages = FilePages::new();
+    static STORE: RamStorage = unsafe { RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    let mut ram = STORE.borrow_mut();
+    let old = ram.add(2, b"old", 0o100600, None).unwrap();
+    ram.write(old, 0, &[0xa5; BLOCK * 3]).unwrap();
+    ram.detach(Entry::node(old)).unwrap();
+    assert_eq!(ram.collect(old), Some(2));
+
+    let ino = ram.add(2, b"new", 0o100600, None).unwrap();
+    let index = ram.index(ino).unwrap();
+    let mut one = [1u8; 100];
+    let mut two = [2u8; BLOCK];
+    let mut three = [3u8; BLOCK];
+    let slices = [
+        (one.as_mut_ptr(), one.len()),
+        (one.as_mut_ptr(), 0),
+        (two.as_mut_ptr(), two.len()),
+        (three.as_mut_ptr(), 31),
+    ];
+    // SAFETY: disjoint, initialized inputs, an unmapped file and a live index.
+    let n = unsafe { ram.write_slices_fast(index, ino, 0, Some(2), 23, &slices, None) };
+    assert_eq!(n, Ok(BLOCK + 131));
+    assert_eq!(ram.pool.used, 2);
+    let pages = &ram.nodes[index].pages;
+    ram.pool.edit(pages[0].slot, |p| {
+        assert!(p[..23].iter().all(|&b| b == 0));
+        assert_eq!(&p[23..123], &one);
+        assert!(p[123..].iter().all(|&b| b == 2));
+    });
+    ram.pool.edit(pages[1].slot, |p| {
+        assert!(p[..123].iter().all(|&b| b == 2));
+        assert_eq!(&p[123..154], &three[..31]);
+        assert!(p[154..].iter().all(|&b| b == 0));
+    });
+    // A partial overwrite preserves bytes on both sides. The quota limits
+    // growth to the last byte of the second page, even across two slices.
+    let pos = BLOCK as u64 + 7;
+    // SAFETY: same buffer and file guarantees as above.
+    let n = unsafe { ram.write_slices_fast(index, ino, 0, Some(2), pos, &slices[..1], None) };
+    assert_eq!(n, Ok(100));
+    ram.pool.edit(ram.nodes[index].pages[1].slot, |p| {
+        assert_eq!(p[6], 2);
+        assert_eq!(&p[7..107], &one);
+        assert_eq!(p[107], 2);
+    });
+    // SAFETY: same buffer and file guarantees as above.
+    let n = unsafe { ram.write_slices_fast(index, ino, 0, Some(2), pos, &slices, None) };
+    assert_eq!(n, Ok(BLOCK - 7));
+    assert_eq!(ram.metadata(ino).unwrap().size, (BLOCK * 2) as u64);
+    assert_eq!(ram.pool.used, 2);
+    // SAFETY: same buffer and file guarantees as above.
+    let n =
+        unsafe { ram.write_slices_fast(index, ino, 0, Some(2), 2 * BLOCK as u64, &slices, None) };
+    assert_eq!(n, Err(ENOSPC));
+}
+
 pub(super) struct Ram {
     nodes: Nodes,
     node_end: usize,
@@ -957,6 +1090,22 @@ impl Ram {
         self.buckets[bucket] = index as u32;
     }
 
+    fn unlink_at(&mut self, index: usize, bucket: usize, previous: u32) -> Result<()> {
+        let next = self.nodes[index].hash_next;
+        let link = if previous == NO_NODE {
+            &mut self.buckets[bucket]
+        } else {
+            &mut self.nodes[previous as usize].hash_next
+        };
+        // Never splice a chain through a cursor invalidated by an insertion.
+        if *link != index as u32 {
+            return Err(ENOENT);
+        }
+        *link = next;
+        self.nodes[index].hash_next = NO_NODE;
+        Ok(())
+    }
+
     fn index_remove(&mut self, index: usize) {
         let loc = &self.nodes[index].location;
         let bucket = dentry_bucket(loc.parent, loc.name());
@@ -966,12 +1115,7 @@ impl Ram {
         while cursor != NO_NODE {
             let next = self.nodes[cursor as usize].hash_next;
             if cursor == target {
-                if prev == NO_NODE {
-                    self.buckets[bucket] = next;
-                } else {
-                    self.nodes[prev as usize].hash_next = next;
-                }
-                self.nodes[index].hash_next = NO_NODE;
+                self.unlink_at(index, bucket, prev).expect("just located");
                 return;
             }
             prev = cursor;
@@ -1155,14 +1299,30 @@ impl Ram {
     }
 
     pub(super) fn entry(&self, parent: u32, name: &[u8]) -> Option<Entry> {
-        let mut cursor = self.buckets[dentry_bucket(parent, name)];
+        self.find(ChildName::new(parent, name)).map(|hit| hit.entry)
+    }
+
+    pub(super) fn find(&self, key: ChildName<'_>) -> Option<Found> {
+        let ChildName {
+            parent,
+            name,
+            bucket,
+        } = key;
+        let mut previous = NO_NODE;
+        let mut cursor = self.buckets[bucket];
         while cursor != NO_NODE {
-            let idx = cursor as usize;
-            let loc = &self.nodes[idx].location;
+            let index = cursor as usize;
+            let node = &self.nodes[index];
+            let loc = &node.location;
             if loc.linked && loc.parent == parent && loc.name() == name {
-                return Some(Entry(idx));
+                return Some(Found {
+                    entry: Entry(index),
+                    bucket,
+                    previous,
+                });
             }
-            cursor = self.nodes[idx].hash_next;
+            previous = cursor;
+            cursor = node.hash_next;
         }
         if self.alias_count == 0 {
             return None;
@@ -1176,7 +1336,11 @@ impl Ram {
                         && alias.location.name() == name
                 })
             })
-            .map(|index| Entry(index + SLOTS))
+            .map(|index| Found {
+                entry: Entry(index + SLOTS),
+                bucket,
+                previous,
+            })
     }
 
     pub(super) fn child(&self, parent: u32, name: &[u8]) -> Option<u32> {
@@ -1229,10 +1393,45 @@ impl Ram {
         mode: u16,
         now: Option<(i64, u32)>,
     ) -> Result<u32> {
-        self.check_parent(parent)?;
+        self.add_named(ChildName::new(parent, name), mode, now)
+    }
+
+    pub(super) fn add_named(
+        &mut self,
+        key: ChildName<'_>,
+        mode: u16,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let ChildName {
+            parent,
+            name,
+            bucket,
+        } = key;
+        // A lower parent has no RAM counters. For RAM keep its index, not a
+        // reference across the potentially allocating child reservation.
+        let directory = if parent >= FIRST_INODE {
+            let i = self.index(parent)?;
+            let node = &self.nodes[i];
+            if !node.live || !node.location.linked {
+                return Err(ENOENT);
+            }
+            Some(i)
+        } else {
+            None
+        };
         let location = Dentry::new(parent, name)?;
-        let mount = self.mount_root(parent);
         let index = self.alloc_node_slot()?;
+        let mount = if let Some(i) = directory {
+            let dir = &mut self.nodes[i];
+            dir.adjust_counts(1, i32::from(mode & 0xf000 == 0x4000));
+            if let Some(t) = now {
+                dir.times[1] = t;
+                dir.times[2] = t;
+            }
+            dir.mount
+        } else {
+            0
+        };
         let node = &mut self.nodes[index];
         node.live = true;
         node.mount = mount;
@@ -1240,9 +1439,8 @@ impl Ram {
         node.mode = mode;
         node.links = 1;
         node.times = [now.unwrap_or_default(); 3];
-        self.index_insert(index);
-        self.adjust_parent_counts(parent, 1, i32::from(mode & 0xf000 == 0x4000));
-        self.touch_times(parent, true, true, now);
+        node.hash_next = self.buckets[bucket];
+        self.buckets[bucket] = index as u32;
         Ok(Self::inode(index))
     }
 
@@ -1983,6 +2181,14 @@ impl Ram {
     }
 
     pub(super) fn detach(&mut self, entry: Entry) -> Result<()> {
+        self.detach_inner(entry, None)
+    }
+
+    pub(super) fn detach_found(&mut self, found: Found) -> Result<()> {
+        self.detach_inner(found.entry, Some(found))
+    }
+
+    fn detach_inner(&mut self, entry: Entry, found: Option<Found>) -> Result<()> {
         let Entry(index) = entry;
         let inode = if index < SLOTS {
             Self::inode(index)
@@ -1996,7 +2202,11 @@ impl Ram {
             if !self.nodes[index].location.linked {
                 return Err(ENOENT);
             }
-            self.index_remove(index);
+            if let Some(hit) = found {
+                self.unlink_at(index, hit.bucket, hit.previous)?;
+            } else {
+                self.index_remove(index);
+            }
             let parent = self.nodes[index].location.parent;
             let is_dir = self.nodes[index].mode & 0xf000 == 0x4000;
             self.nodes[index].location.linked = false;
@@ -2026,6 +2236,15 @@ impl Ram {
         self.alias_count -= 1;
         self.adjust_parent_counts(parent, -1, 0);
         Some(parent)
+    }
+
+    // Unlink only needs the live owner for the sticky bit. Do not materialize
+    // stat data or walk the inode table separately for each flag.
+    pub(super) fn removable_regular(&self, entry: Entry) -> Option<(u32, u32)> {
+        let inode = self.entry_inode(entry)?;
+        let node = self.get(inode).ok()?;
+        (node.mode & 0xf000 == 0x8000 && node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) == 0)
+            .then_some((inode, node.uid))
     }
 
     pub(super) fn linked_regular(&self, inode: u32) -> bool {
@@ -2862,6 +3081,10 @@ impl Ram {
         let mut total = 0usize;
         let mut gapped = base_off <= self.nodes[index].size;
         let mut hint = base_off >> 12;
+        // Input slices split on *user* page boundaries. Several consecutive
+        // slices can fill the same new file page. Until we leave that page
+        // it is private to this borrow, so clear only its final unused tail.
+        let mut pending_tail = None;
         'outer: for &(ptr, req) in slices {
             if req == 0 {
                 continue;
@@ -2909,14 +3132,16 @@ impl Ram {
                                 break 'outer;
                             }
                         };
-                        node.pages.insert(
-                            insert_idx,
-                            PageEntry {
-                                logical,
-                                slot,
-                                initialized: false,
-                            },
-                        );
+                        let entry = PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        };
+                        if insert_idx == node.pages.len() {
+                            node.pages.push(entry);
+                        } else {
+                            node.pages.insert(insert_idx, entry);
+                        }
                         if let Some(used) = mount_used.as_mut() {
                             *used += 1;
                         }
@@ -2937,22 +3162,16 @@ impl Ram {
                 self.pool.edit(slot, |page| {
                     // SAFETY: `done + count <= take <= req`, disjoint valid buffers.
                     unsafe { fast_copy_bytes(src.add(done), page.as_mut_ptr().add(within), count) };
-                    if !existed && count != BLOCK && !PagePool::slot_prezeroed(slot) {
-                        if within != 0 {
-                            // SAFETY: inside `page`.
-                            unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
-                        }
-                        if within + count < BLOCK {
-                            // SAFETY: inside `page`.
-                            unsafe {
-                                fast_zero_bytes(
-                                    page.as_mut_ptr().add(within + count),
-                                    BLOCK - (within + count),
-                                )
-                            };
-                        }
+                    if !existed && within != 0 && !PagePool::slot_prezeroed(slot) {
+                        // SAFETY: the hole ends at the start of the write.
+                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
                     }
                 });
+                if within + count == BLOCK {
+                    pending_tail = None;
+                } else if !existed && !PagePool::slot_prezeroed(slot) {
+                    pending_tail = Some(slot);
+                }
                 node.pages[page_idx].initialized = true;
                 done += count;
             }
@@ -2960,6 +3179,16 @@ impl Ram {
             if done < req {
                 break;
             }
+        }
+        // Short writes due to quota or allocation failure stop before a
+        // new page. A partial last page can only be the one just written.
+        if let Some(slot) = pending_tail {
+            let end = (base_off + total) & (BLOCK - 1);
+            debug_assert_ne!(end, 0);
+            self.pool.edit(slot, |page| {
+                // SAFETY: the suffix lies wholly inside this new page.
+                unsafe { fast_zero_bytes(page.as_mut_ptr().add(end), BLOCK - end) };
+            });
         }
         if total != 0 {
             let node = &mut self.nodes[index];

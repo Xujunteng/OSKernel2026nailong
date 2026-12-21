@@ -2376,10 +2376,11 @@ pub(super) fn run(
                                 let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
                                 // A live, readable single page. Resolve the full
                                 // pathname normally on a cross-page component.
-                                resident_any(ptr, n, false)?
-                                    .copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
-                                let end = bytes[..n].iter().position(|&b| b == 0)?;
-                                let path = core::str::from_utf8(&bytes[..end]).ok()?;
+                                let src = resident_cached(ptr, n, false, &mut inline_tlb)?;
+                                let path = crate::vfs::PathWindow::snapshot(
+                                    &mut bytes,
+                                    core::slice::from_raw_parts(src, n),
+                                )?;
                                 fs.descriptors.resident_path::<UserMemory>(
                                     &mut paths,
                                     op,
