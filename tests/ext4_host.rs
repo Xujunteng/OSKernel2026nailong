@@ -2587,6 +2587,14 @@ fn statfs_reports_the_mounted_ext4_capacity_separately_from_proc() {
 #[test]
 fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     use vfs::User;
+    // This test checks the exact root cookies on a disk without /dev.
+    // Other suites attach a persistent RTC overlay to their shared state.
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    // SAFETY: this fixture exclusively owns POOL under its own mutex.
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    static FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM));
     let mut image = sample();
     // Place a real file named "proc" in the synthetic EXT4 root.
     image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"proc");
@@ -3848,7 +3856,7 @@ fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
         assert_eq!(call!(79, [cwd, 0, 256, 0, 0, 0]), -2);
     }
     assert_eq!(change(&mut f, 56, create, "/tmp/a"), Some(3));
-    assert!(f.node_descriptor(3));
+    assert!(f.resident_stat(3).is_some());
     assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
     let mut stat = [0u8; 128];
     HostUser::load(256, &mut stat).unwrap();
@@ -3897,7 +3905,7 @@ fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
     assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(f.resident_close(4), Some(0));
     assert_eq!(call!(59, [512, 0, 0, 0, 0, 0]), 0);
-    assert!(!f.node_descriptor(3));
+    assert!(f.resident_stat(3).is_none());
     assert_eq!(f.resident_close(3), None);
 }
 
