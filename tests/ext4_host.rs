@@ -13046,6 +13046,122 @@ fn memory_devices_fall_back_while_watched() {
 }
 
 #[test]
+fn resident_path_stat_rechecks_leaves_permissions_and_live_inode_attributes() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let mut paths = vfs::PathWindow::new();
+    let cwd = -100isize as usize;
+    let name = "/tmp/metadata";
+    let create = [cwd, 0, 0o302, 0o600, 0, 0];
+    macro_rules! call {
+        ($n:expr, $args:expr) => {{
+            paths.clear();
+            f.syscall::<HostUser, _>(&mut fs, $n, $args)
+        }};
+    }
+    HostUser::store(0, b"/tmp/metadata\0").unwrap();
+    assert_eq!(call!(56, create), 3);
+    for size in [4097, 1] {
+        assert_eq!(call!(46, [3, size, 0, 0, 0, 0]), 0);
+        assert_eq!(call!(52, [3, 0o640, 0, 0, 0, 0]), 0);
+        assert_eq!(call!(79, [cwd, 0, 256, 0, 0, 0]), 0);
+        let mut stat = [0; 128];
+        HostUser::load(256, &mut stat).unwrap();
+        assert_eq!(f.resident_stat_at(&mut paths, cwd, name, 0), Some(stat));
+        assert_eq!(f.resident_stat(3), Some(stat));
+        assert_eq!(
+            u64::from_le_bytes(stat[48..56].try_into().unwrap()),
+            size as u64
+        );
+        assert_eq!(
+            u32::from_le_bytes(stat[16..20].try_into().unwrap()),
+            0o100640
+        );
+        assert_eq!(call!(291, [cwd, 0, 0x800, 0x7ff, 256, 0]), 0);
+        let mut statx = [0; 256];
+        HostUser::load(256, &mut statx).unwrap();
+        assert_eq!(
+            f.resident_statx_at(&mut paths, cwd, name, 0x800, 0x7ff),
+            Some(statx)
+        );
+        assert!(
+            f.resident_statx_at(&mut paths, cwd, name, 0, 0x8000_0000)
+                .is_none()
+        );
+        for invalid in [
+            "/tmp/../tmp/metadata",
+            "/tmp/metadata/",
+            "/proc/self",
+            "",
+            "/tmp//metadata",
+        ] {
+            assert!(f.resident_stat_at(&mut paths, cwd, invalid, 0).is_none());
+        }
+        assert!(f.resident_stat_at(&mut paths, cwd, name, 0x6000).is_none());
+        assert!(f.resident_stat_at(&mut paths, 3, "metadata", 0).is_none());
+    }
+    let delete = [cwd, 0, 0, 0, 0, 0];
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 35, delete, name, (7, 0)),
+        Some(0)
+    );
+    assert!(f.resident_stat_at(&mut paths, cwd, name, 0).is_none());
+    let old = f.resident_stat(3).unwrap();
+    assert_eq!(u32::from_le_bytes(old[20..24].try_into().unwrap()), 0);
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 56, create, name, (8, 0)),
+        Some(4)
+    );
+    let fresh = f.resident_stat_at(&mut paths, cwd, name, 0).unwrap();
+    assert_eq!(f.resident_stat(4), Some(fresh));
+    assert_ne!(fresh[8..16], old[8..16]);
+    // A stat lookup cannot grant permission to create or delete in a
+    // searchable yet unwritable parent. The leaf need not be readable.
+    HostUser::store(64, b"/tmp\0").unwrap();
+    assert_eq!(call!(53, [cwd, 64, 0o555, 0, 0, 0]), 0);
+    let saved = f.credentials;
+    f.credentials.uid.fs = 42;
+    f.credentials.effective = 0;
+    assert_eq!(f.resident_stat_at(&mut paths, cwd, name, 0), Some(fresh));
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 35, delete, name, (9, 0)),
+        None
+    );
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 56, create, "/tmp/denied", (9, 0)),
+        None
+    );
+    assert_eq!(call!(35, delete), -13);
+    f.credentials = saved;
+    assert_eq!(call!(53, [cwd, 64, 0o700, 0, 0, 0]), 0);
+    f.credentials.uid.fs = 42;
+    f.credentials.effective = 0;
+    assert!(f.resident_stat_at(&mut paths, cwd, name, 0).is_none());
+    assert_eq!(call!(79, [cwd, 0, 256, 0, 0, 0]), -13);
+    f.credentials = saved;
+
+    // Observers must see the full namespace operation exactly once.
+    assert_eq!(call!(26, [0o4000, 0, 0, 0, 0, 0]), 5);
+    assert!(call!(27, [5, 64, 0x200, 0, 0, 0]) > 0);
+    assert_eq!(f.resident_stat_at(&mut paths, cwd, name, 0), None);
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 35, delete, name, (10, 0)),
+        None
+    );
+    assert_eq!(call!(35, delete), 0);
+    assert_eq!(call!(63, [5, 256, 128, 0, 0, 0]), 32);
+    let mut event = [0; 32];
+    HostUser::load(256, &mut event).unwrap();
+    assert_eq!(u32::from_le_bytes(event[4..8].try_into().unwrap()), 0x200);
+    assert_eq!(&event[16..25], b"metadata\0");
+    assert_eq!(call!(63, [5, 256, 128, 0, 0, 0]), -11);
+}
+
+#[test]
 fn resident_statx_and_ready_sets_track_live_file_descriptions() {
     use vfs::User;
     let mut image = sample();

@@ -302,6 +302,54 @@ unsafe fn inline_iov(
     }
 }
 
+#[inline]
+fn resident_name<'a>(ptr: usize, tlb: &mut InlineTlb, bytes: &'a mut [u8; 128]) -> Option<&'a str> {
+    let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
+    let src = resident_cached(ptr, n, false, tlb)?;
+    // SAFETY: PLV3 is stopped. Snapshot one checked readable page fragment
+    // before any output, including a stat buffer aliased with the name.
+    crate::vfs::PathWindow::snapshot(bytes, unsafe { core::slice::from_raw_parts(src, n) })
+}
+
+// Keep pathname snapshots and stat buffers off the ordinary I/O stack.
+#[inline(never)]
+fn inline_stat(
+    files: &crate::vfs::FileState,
+    paths: &mut crate::vfs::PathWindow,
+    inline_tlb: &mut InlineTlb,
+    ctx: &Context,
+) -> Option<usize> {
+    match ctx.regs[11] {
+        291 => {
+            let mut buf = [0; 128];
+            let name = resident_name(ctx.regs[5], inline_tlb, &mut buf)?;
+            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
+            let bytes =
+                files.resident_statx_at(paths, ctx.regs[4], name, ctx.regs[6], ctx.regs[7])?;
+            // SAFETY: validated 256-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
+            Some(0)
+        }
+        79 => {
+            let mut buf = [0; 128];
+            let name = resident_name(ctx.regs[5], inline_tlb, &mut buf)?;
+            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat_at(paths, ctx.regs[4], name, ctx.regs[7])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        80 => {
+            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -349,35 +397,6 @@ unsafe fn inline_other(
                     Ok(())
                 },
             ) as usize)
-        }
-        291 => {
-            // SAFETY: validated 1-byte readable resident slice.
-            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
-                return None;
-            }
-            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
-            let bytes = files.resident_statx(ctx.regs[4], ctx.regs[6], ctx.regs[7])?;
-            // SAFETY: validated 256-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
-            Some(0)
-        }
-        79 if ctx.regs[7] == 0x1000 => {
-            // SAFETY: validated 1-byte readable resident slice.
-            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
-                return None;
-            }
-            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
-            let bytes = files.resident_stat(ctx.regs[4])?;
-            // SAFETY: validated 128-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
-            Some(0)
-        }
-        80 => {
-            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
-            let bytes = files.resident_stat(ctx.regs[4])?;
-            // SAFETY: validated 128-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
-            Some(0)
         }
         82 | 83 => match files.fast_ram_sync(fast_fd, ctx.regs[4]) {
             Ok(Some(v)) => Some(v),
@@ -2371,16 +2390,8 @@ pub(super) fn run(
                             .resident_call(space, tgid, &tasks.actions[task.group]),
                             op @ (35 | 56) => {
                                 let args = ctx.regs[4..10].try_into().ok()?;
-                                let ptr = ctx.regs[5];
-                                let mut bytes = [0u8; 128];
-                                let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
-                                // A live, readable single page. Resolve the full
-                                // pathname normally on a cross-page component.
-                                let src = resident_cached(ptr, n, false, &mut inline_tlb)?;
-                                let path = crate::vfs::PathWindow::snapshot(
-                                    &mut bytes,
-                                    core::slice::from_raw_parts(src, n),
-                                )?;
+                                let mut bytes = [0; 128];
+                                let path = resident_name(ctx.regs[5], &mut inline_tlb, &mut bytes)?;
                                 fs.descriptors.resident_path::<UserMemory>(
                                     &mut paths,
                                     op,
@@ -2498,6 +2509,9 @@ pub(super) fn run(
                                 call,
                                 limits.fsize.soft,
                             ),
+                            79 | 80 | 291 => {
+                                inline_stat(fs.descriptors, &mut paths, &mut inline_tlb, ctx)
+                            }
                             _ => inline_other(
                                 fs.descriptors,
                                 &mut fast_fd,

@@ -164,7 +164,10 @@ pub unsafe fn resume_for(
 /// Only the data fault handler can replace one non-global data leaf. It
 /// must not change any mapping on failure. The inline handler must drop
 /// cached translations before using any of them when its flag is true.
+// Keep this hot PLV3 return loop in its own frame. Inlining it into the
+// much larger dispatcher slowed ordinary reads and writes in the batch.
 #[cfg(feature = "la-suite")]
+#[inline(never)]
 pub(crate) unsafe fn resume_until(
     space: &mut AddressSpace<'_>,
     context: &mut Context,

@@ -3803,6 +3803,7 @@ impl FileState {
         Ok(())
     }
 
+    #[inline(always)]
     fn statx_record(&self, meta: Located) -> [u8; 256] {
         let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
         const MOUNT_ROOT: u64 = 0x2000;
@@ -3820,6 +3821,7 @@ impl FileState {
 
     // Only RAM inodes are guaranteed not to require device access. Re-read
     // the live inode, mount and flags for every query, including after unlink.
+    #[inline(always)]
     fn resident_metadata(&self, fd: usize) -> Option<Located> {
         let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Node(inode) = file.object else {
@@ -3834,11 +3836,13 @@ impl FileState {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn resident_stat(&self, fd: usize) -> Option<[u8; 128]> {
         let node = self.resident_metadata(fd)?;
         Some(encode_stat(node.meta, self.stat_device(node.inode)))
     }
 
+    #[inline(always)]
     pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
         const EMPTY_PATH: usize = 0x1000;
         const NO_AUTOMOUNT: usize = 0x800;
@@ -7620,36 +7624,29 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     Ok(0)
 }
 
+#[inline(always)]
 fn encode_stat(meta: Metadata, device: blocks::DeviceNumber) -> [u8; 128] {
     let mut bytes = [0; 128];
-    let dev = device.encoded();
-    bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
+    bytes[0..8].copy_from_slice(&u64::from(device.encoded()).to_le_bytes());
+    bytes[8..16].copy_from_slice(&u64::from(meta.inode).to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::from(meta.mode).to_le_bytes());
+    bytes[20..24].copy_from_slice(&u32::from(meta.links).to_le_bytes());
+    bytes[24..28].copy_from_slice(&meta.uid.to_le_bytes());
+    bytes[28..32].copy_from_slice(&meta.gid.to_le_bytes());
     bytes[32..40].copy_from_slice(&u64::from(meta.rdev).to_le_bytes());
-    for (offset, value) in [
-        (8, meta.inode as u64),
-        (48, meta.size),
-        (64, meta.blocks),
-        (72, meta.atime.0 as u64),
-        (80, meta.atime.1 as u64),
-        (88, meta.mtime.0 as u64),
-        (96, meta.mtime.1 as u64),
-        (104, meta.ctime.0 as u64),
-        (112, meta.ctime.1 as u64),
-    ] {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    for (offset, value) in [
-        (16, u32::from(meta.mode)),
-        (20, u32::from(meta.links)),
-        (24, meta.uid),
-        (28, meta.gid),
-        (56, 4096u32),
-    ] {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    bytes[48..56].copy_from_slice(&meta.size.to_le_bytes());
+    bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    bytes[64..72].copy_from_slice(&meta.blocks.to_le_bytes());
+    bytes[72..80].copy_from_slice(&meta.atime.0.to_le_bytes());
+    bytes[80..88].copy_from_slice(&u64::from(meta.atime.1).to_le_bytes());
+    bytes[88..96].copy_from_slice(&meta.mtime.0.to_le_bytes());
+    bytes[96..104].copy_from_slice(&u64::from(meta.mtime.1).to_le_bytes());
+    bytes[104..112].copy_from_slice(&meta.ctime.0.to_le_bytes());
+    bytes[112..120].copy_from_slice(&u64::from(meta.ctime.1).to_le_bytes());
     bytes
 }
 
+#[inline(always)]
 fn encode_statx(
     meta: Located,
     device: blocks::DeviceNumber,
@@ -7665,29 +7662,23 @@ fn encode_statx(
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
-    for (offset, value) in [
-        (0, 0x17ffu32),
-        (4, 4096),
-        (16, u32::from(meta.links)),
-        (20, meta.uid),
-        (24, meta.gid),
-    ] {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    bytes[0..4].copy_from_slice(&0x17ffu32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
     bytes[8..16].copy_from_slice(&attributes.to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::from(meta.links).to_le_bytes());
+    bytes[20..24].copy_from_slice(&meta.uid.to_le_bytes());
+    bytes[24..28].copy_from_slice(&meta.gid.to_le_bytes());
     bytes[28..30].copy_from_slice(&meta.mode.to_le_bytes());
-    for (offset, value) in [
-        (32, u64::from(meta.inode)),
-        (40, meta.size),
-        (48, meta.blocks),
-        (56, attributes_mask),
-    ] {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    for (offset, (seconds, nanos)) in [(64, meta.atime), (96, meta.ctime), (112, meta.mtime)] {
-        bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
-        bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
-    }
+    bytes[32..40].copy_from_slice(&u64::from(meta.inode).to_le_bytes());
+    bytes[40..48].copy_from_slice(&meta.size.to_le_bytes());
+    bytes[48..56].copy_from_slice(&meta.blocks.to_le_bytes());
+    bytes[56..64].copy_from_slice(&attributes_mask.to_le_bytes());
+    bytes[64..72].copy_from_slice(&meta.atime.0.to_le_bytes());
+    bytes[72..76].copy_from_slice(&meta.atime.1.to_le_bytes());
+    bytes[96..104].copy_from_slice(&meta.ctime.0.to_le_bytes());
+    bytes[104..108].copy_from_slice(&meta.ctime.1.to_le_bytes());
+    bytes[112..120].copy_from_slice(&meta.mtime.0.to_le_bytes());
+    bytes[120..124].copy_from_slice(&meta.mtime.1.to_le_bytes());
     bytes
 }
 

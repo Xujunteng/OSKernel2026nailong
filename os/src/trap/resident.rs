@@ -92,7 +92,7 @@ fn attempt_other(regs: &[usize; 32]) -> Option<(usize, bool)> {
     match regs[17] {
         op @ (35 | 56 | 57) => crate::disk::resident_fs(op, args).map(|n| (n, false)),
         72 => crate::disk::resident_select(args),
-        79 if d == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
+        79 => crate::disk::resident_stat(a, Some((b, d)), c),
         80 => crate::disk::resident_stat(a, None, b),
         82 | 83 => crate::disk::resident_sync(a),
         291 => crate::disk::resident_statx(a, b, c, d, e),

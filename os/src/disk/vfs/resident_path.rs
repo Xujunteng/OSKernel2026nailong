@@ -193,6 +193,74 @@ impl FileState {
         None
     }
 
+    /// Only plain RAM files can be answered without following links, touching
+    /// a device or consulting a special filesystem. Search the parent, but
+    /// stat does not require permission to read the contents of the leaf.
+    fn resident_named_metadata(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+    ) -> Option<Located> {
+        const SIMPLE: usize = 0x100 | 0x800 | 0x1000; // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH
+        if flags & !SIMPLE != 0 || !self.quiet_files() {
+            return None;
+        }
+        let (dir, name) = window.parent(self, fd, path, false)?;
+        self.search(dir.meta, Access::Filesystem).ok()?;
+        if self.is_cgroup(dir.inode) {
+            return None;
+        }
+        let ram = self.ram.borrow();
+        let inode = ram.child(dir.inode, name)?;
+        let meta = ram.metadata(inode).ok()?;
+        if !meta.is_file() || self.is_cgroup(inode) {
+            return None;
+        }
+        Some(Located {
+            meta,
+            mount: dir.mount,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_stat_at(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+    ) -> Option<[u8; 128]> {
+        if path.is_empty() {
+            return if flags == 0x1000 {
+                self.resident_stat(fd)
+            } else {
+                None
+            };
+        }
+        let node = self.resident_named_metadata(window, fd, path, flags)?;
+        Some(encode_stat(node.meta, self.stat_device(node.inode)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_statx_at(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+        mask: usize,
+    ) -> Option<[u8; 256]> {
+        if path.is_empty() {
+            return self.resident_statx(fd, flags, mask);
+        }
+        if mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        Some(self.statx_record(self.resident_named_metadata(window, fd, path, flags)?))
+    }
+
     // Both paths have resolved the mount and a regular RAM file. quiet_files
     // excludes all observers. Set just the live part of the name in place.
     fn install_regular(&mut self, fd: usize, dir: &Located, name: &[u8], inode: u32, flags: usize) {
