@@ -69,14 +69,14 @@ impl Window {
     pub(super) fn load(&self, off: usize, dst: &mut [u8]) -> Result<()> {
         self.visit(off, dst.len(), false, |p, i, n| {
             // SAFETY: the kernel output is disjoint from this user fragment.
-            unsafe { p.copy_to_nonoverlapping(dst.as_mut_ptr().add(i), n) };
+            unsafe { super::super::fast_copy_bytes(p, dst.as_mut_ptr().add(i), n) };
         })
     }
 
     pub(super) fn store(&self, off: usize, src: &[u8]) -> Result<()> {
         self.visit(off, src.len(), true, |p, i, n| {
             // SAFETY: both pages were checked for writes before any store.
-            unsafe { src.as_ptr().add(i).copy_to_nonoverlapping(p, n) };
+            unsafe { super::super::fast_copy_bytes(src.as_ptr().add(i), p, n) };
         })
     }
 }

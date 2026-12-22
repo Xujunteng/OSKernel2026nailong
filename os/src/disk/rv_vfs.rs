@@ -945,19 +945,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
             }
-            if matches!(id, 206 | 207)
-                && args[4] != 0
-                && (1..=crate::config::PAGE_SIZE).contains(&args[2])
-            {
+            if matches!(id, 206 | 207) && (1..=crate::config::PAGE_SIZE).contains(&args[2]) {
                 // SAFETY: the current root cannot change until this attempt
                 // has returned and released the file and network borrows.
                 if let Some(done) = unsafe {
-                    files.addressed_datagram(
-                        id,
-                        args,
-                        expected,
-                        socket_lookup(current_user_token()),
-                    )
+                    files.checked_socket_io(id, args, expected, socket_lookup(current_user_token()))
                 } {
                     return Ok((done, before, files.pipe_generation()));
                 }

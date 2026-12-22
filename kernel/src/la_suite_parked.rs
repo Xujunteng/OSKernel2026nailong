@@ -132,7 +132,7 @@ impl<const N: usize> Parked<N> {
         end: usize,
         threads: Range<usize>,
     ) -> impl Iterator<Item = usize> + use<N> {
-        self.scan(end, threads, true)
+        self.eligible(end, threads, true, 0)
     }
 
     pub(crate) fn candidates(
@@ -140,7 +140,7 @@ impl<const N: usize> Parked<N> {
         end: usize,
         threads: Range<usize>,
     ) -> impl Iterator<Item = usize> + use<N> {
-        self.scan(end, threads, false)
+        self.eligible(end, threads, false, 0)
     }
 
     pub(crate) fn rotated(
@@ -149,7 +149,40 @@ impl<const N: usize> Parked<N> {
         threads: Range<usize>,
         first: usize,
     ) -> impl Iterator<Item = usize> + use<N> {
-        let mut scan = self.scan(end, threads, false);
+        self.eligible(end, threads, false, first)
+    }
+
+    // Snapshot the same live set as scan(). When both disjoint ranges
+    // fit in one word, remove only their gap before rotating the bits.
+    // The iterator restores the original slot numbers on each yield.
+    #[inline(always)]
+    fn eligible(
+        &self,
+        end: usize,
+        threads: Range<usize>,
+        events: bool,
+        first: usize,
+    ) -> Eligible<N> {
+        if N != 0 && end <= 64 {
+            let below = |n: usize| 1u64.checked_shl(n as u32).unwrap_or(0).wrapping_sub(1);
+            let allowed = |i: usize| !(self.masks[i] | if events { self.ordinary[i] } else { 0 });
+            let mut mask = below(end) & allowed(0);
+            let start = first.min(end);
+            // Borrowed slots below end are already present exactly once.
+            // Compact the unused hole before the remaining worker range.
+            let from = threads.start.max(end);
+            let n = threads.end.saturating_sub(from);
+            if n == 0 {
+                return Eligible::One(mask.rotate_right(start as u32), start, 64, 0);
+            }
+            if n <= 64 - end && from / 64 == (threads.end - 1) / 64 {
+                let workers = (allowed(from / 64) >> (from % 64)) & below(n);
+                mask |= workers << end;
+                let cursor = start + first.saturating_sub(from).min(n);
+                return Eligible::One(mask.rotate_right(cursor as u32), cursor, end, from - end);
+            }
+        }
+        let mut scan = self.scan(end, threads, events);
         let word = first / 64;
         if first != 0 && word < scan.words {
             let mask = u64::MAX << (first % 64);
@@ -159,7 +192,7 @@ impl<const N: usize> Parked<N> {
             scan.wrap = Some((word, scan.ready[word] & !mask));
             scan.ready[word] &= mask;
         }
-        scan
+        Eligible::Many(scan)
     }
 
     // Snapshot just the eligible bits. Slots can be woken while walking the
@@ -194,6 +227,29 @@ impl<const N: usize> Parked<N> {
     }
 }
 
+enum Eligible<const N: usize> {
+    // Rotated mask, cursor in the compact mask, first worker, removed gap.
+    One(u64, usize, usize, usize),
+    Many(Scan<N>),
+}
+
+impl<const N: usize> Iterator for Eligible<N> {
+    type Item = usize;
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::One(0, ..) => None,
+            Self::One(bits, start, pivot, gap) => {
+                let first = bits.trailing_zeros() as usize;
+                *bits &= *bits - 1;
+                let at = (first + *start) & 63;
+                Some(if at < *pivot { at } else { at + *gap })
+            }
+            Self::Many(scan) => scan.next(),
+        }
+    }
+}
+
 struct Scan<const N: usize> {
     ready: [u64; N],
     pos: usize,
@@ -203,7 +259,7 @@ struct Scan<const N: usize> {
 
 impl<const N: usize> Iterator for Scan<N> {
     type Item = usize;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.pos >= self.words {
@@ -353,6 +409,12 @@ mod tests {
         for (end, threads) in [
             (0, 440..440),
             (1, 440..440),
+            (64, 0..64),
+            (61, 63..64),
+            (64, 64..128),
+            (63, 416..440),
+            (0, 416..440),
+            (2, 448..448),
             (64, 10..65),
             (127, 416..440),
             (416, 397..424),
@@ -369,6 +431,36 @@ mod tests {
                 assert!(parked.rotated(end, threads.clone(), start).eq(expected));
             }
         }
+    }
+
+    #[test]
+    fn snapshots_distinguish_ordinary_events_and_borrowed_slots() {
+        let mut set = Parked::<7>::default();
+        for n in [0, 3, 9, 62, 64, 415, 418, 439] {
+            set.sleep(n, false);
+        }
+        for n in [2, 17, 63, 65, 416] {
+            set.ordinary(n);
+        }
+        for (end, threads) in [
+            (0, 0..0),
+            (8, 4..64),
+            (64, 416..440),
+            (63, 63..66),
+            (65, 415..440),
+        ] {
+            let all = (0..end).chain(threads.start.max(end)..threads.end);
+            let allowed = all.filter(|i| ![0, 3, 9, 62, 64, 415, 418, 439].contains(i));
+            let events = allowed
+                .clone()
+                .filter(|i| ![2, 17, 63, 65, 416].contains(i));
+            assert!(set.candidates(end, threads.clone()).eq(allowed));
+            assert!(set.events(end, threads).eq(events));
+        }
+        let mut snapshot = set.events(64, 440..440);
+        set.clear();
+        assert!(!snapshot.any(|n| n == 0 || n == 63));
+        assert_eq!(set.events(64, 440..440).count(), 64);
     }
 
     #[test]

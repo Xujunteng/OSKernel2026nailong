@@ -4193,12 +4193,26 @@ impl Ram {
     }
 }
 
-/// Unrolled 64-byte word copy for disjoint valid ranges.
+// Keep file-page transfers on their existing unroll width. Only the
+// validated user-copy entry groups whole fragments in the same loop.
+#[inline]
+unsafe fn fast_copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller pins two valid disjoint ranges for the transfer.
+    unsafe { copy_blocks::<false>(src, dst, len) }
+}
+
+/// Copy a validated, pinned user buffer to or from disjoint kernel storage.
 ///
 /// # Safety
-/// `src..src+len` and `dst..dst+len` must be valid, readable/writable, and non-overlapping.
+/// `src..src+len` and `dst..dst+len` must be valid, readable/writable and disjoint.
+#[inline]
+pub(crate) unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller holds the mappings and checks the entire range.
+    unsafe { copy_blocks::<true>(src, dst, len) }
+}
+
 #[inline(never)]
-pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+unsafe fn copy_blocks<const BULK: bool>(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
     if len == 0 {
         return;
     }
@@ -4215,9 +4229,11 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
         len -= head;
         let mut s = src.cast::<u64>();
         let mut d = dst.cast::<u64>();
-        while len >= 64 {
-            // SAFETY: 8-byte aligned disjoint ranges of at least 64 bytes.
-            // Volatile word stores keep LLVM from lowering back to byte/single-word memcpy.
+        // Equal alignment is already established. Group loads together
+        // to avoid switching between two translations on every word.
+        #[inline(always)]
+        unsafe fn copy_64(s: *const u64, d: *mut u64) {
+            // SAFETY: only called on aligned, disjoint 64-byte blocks.
             unsafe {
                 let w0 = s.read();
                 let w1 = s.add(1).read();
@@ -4235,6 +4251,37 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
                 d.add(5).write_volatile(w5);
                 d.add(6).write_volatile(w6);
                 d.add(7).write_volatile(w7);
+            }
+        }
+        #[inline(always)]
+        unsafe fn copy_256(s: *const u64, d: *mut u64) {
+            // SAFETY: each of the four aligned pairs is inside this block.
+            unsafe {
+                copy_64(s, d);
+                copy_64(s.add(8), d.add(8));
+                copy_64(s.add(16), d.add(16));
+                copy_64(s.add(24), d.add(24));
+            }
+        }
+        // Amortize loop bookkeeping on full fragments. Retain the same
+        // load/store sequence and handle sub-block tails exactly.
+        const GROUP: usize = 1024;
+        while BULK && len >= GROUP {
+            // SAFETY: this group is wholly inside both aligned ranges.
+            unsafe {
+                copy_256(s, d);
+                copy_256(s.add(32), d.add(32));
+                copy_256(s.add(64), d.add(64));
+                copy_256(s.add(96), d.add(96));
+                s = s.add(GROUP / 8);
+                d = d.add(GROUP / 8);
+            }
+            len -= GROUP;
+        }
+        while len >= 64 {
+            // SAFETY: at least one complete block remains.
+            unsafe {
+                copy_64(s, d);
                 s = s.add(8);
                 d = d.add(8);
             }

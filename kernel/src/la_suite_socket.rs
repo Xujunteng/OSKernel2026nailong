@@ -102,11 +102,10 @@ impl Task {
             }
             result
         } else if matches!(call, 206 | 207)
-            && args[4] != 0
             // SAFETY: PLV3 is stopped and this task's mappings are pinned.
             // A blocking result saves the socket ID, never a page pointer.
             && let Some(done) = unsafe {
-                files.addressed_datagram(call, args, expected, super::socket_buffer)
+                files.checked_socket_io(call, args, expected, super::socket_buffer)
             }
         {
             done
