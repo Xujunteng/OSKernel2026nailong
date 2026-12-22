@@ -120,6 +120,11 @@ impl Tasks<'_> {
                 }
             }
         }
+        // A requeue alone changes neither the task state nor its deadline.
+        // A wake must expose all matching tasks to the very next selection.
+        if woken != 0 {
+            self.quiet.clear();
+        }
         woken + moved
     }
 

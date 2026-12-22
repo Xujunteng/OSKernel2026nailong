@@ -1433,6 +1433,15 @@ impl<'a> Tasks<'a> {
                             self.quiet.leader(slot, task.id.parent_pid);
                         }
                     }
+                    // An untimed futex waiter cannot become ready by polling.
+                    // wake_futex scans used_slots (including parked tasks).
+                    // Wakes, signals and exits invalidate this snapshot.
+                    State::Futex { deadline, .. }
+                        if deadline == clock::Deadline::counter(u64::MAX) =>
+                    {
+                        self.readers[slot] = None;
+                        self.quiet.sleep(slot, true);
+                    }
                     State::LocalIoWait(w) if w.independent_poll(files) => {
                         self.readers[slot] = w.reader_queue();
                         self.quiet.sleep(slot, false)

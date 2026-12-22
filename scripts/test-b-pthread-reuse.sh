@@ -7,9 +7,15 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root"
 echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
+src="$PWD/tests/fixtures/b_pthread_reuse.c"
+success='128 joins, per-thread errno, TLS, shared memory and zero reuse passed'
+if [ "${1:-}" = --waiters ]; then
+    shift
+    src="$PWD/tests/fixtures/b_futex_quiet.c"
+    success='futex requeue, timed peer, signals, slot reuse and shared waits passed'
+fi
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do
-    src="$PWD/tests/fixtures/b_pthread_reuse.c"
     case "$arch" in
         rv)
             cc=${RV_CC:-riscv64-linux-gnu-gcc}
@@ -45,7 +51,7 @@ for arch in "$@"; do
     truncate -s 16M "$tmp/$arch.img"
     mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/$arch.img"
     for mode in contest default; do
-        echo "$arch pthread reuse $mode"
+        echo "$arch $(basename "$src") $mode"
         case "$mode" in
             contest) clock='-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm' ;;
             default) clock='-rtc base=utc' ;;
@@ -58,7 +64,7 @@ for arch in "$@"; do
         cat "$tmp/serial"
         grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
         grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
-        grep -Fxq '128 joins, per-thread errno, TLS, shared memory and zero reuse passed' "$tmp/serial"
+        grep -Fxq "$success" "$tmp/serial"
         if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi
     done
 done
