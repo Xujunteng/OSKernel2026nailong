@@ -731,6 +731,19 @@ pub(crate) struct LocalFdWait {
 }
 
 impl LocalFdWait {
+    /// A wake only hints at readable data. Never reuse a read after the table,
+    /// close epoch or anonymous endpoint has changed, including dup3 and fork.
+    #[cfg(any(test, target_arch = "riscv64"))]
+    pub(crate) fn same_pipe_reader(&self, files: &FileState, fd: usize) -> bool {
+        self.pipe_reader.is_some()
+            && files.local_io_wait(63, fd).is_some_and(|now| {
+                self.table == now.table
+                    && self.closed == now.closed
+                    && self.poll == now.poll
+                    && self.pipe_reader == now.pipe_reader
+            })
+    }
+
     /// A private table cannot be closed or shared while its sole owner
     /// sleeps. Only single-fd local polls rely on poll_generation alone.
     #[cfg(target_arch = "loongarch64")]
