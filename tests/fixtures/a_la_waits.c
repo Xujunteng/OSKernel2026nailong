@@ -211,8 +211,53 @@ static void fd_wait_returns(void) {
     SAY("LA fd wait returns passed\n");
 }
 #endif
+#ifndef __riscv
+// Release normal readers together. A first finisher that only needs a
+// short CPU burst must not be the only reader to receive a turn.
+static void reader_turns(void) {
+    enum { N = 4, PAGE = 4096 };
+    struct race { int ready[N], go, done, read[N]; };
+    static const unsigned char data[1024] = { [0] = 'a', [1023] = 'z' };
+    i64 fd = SYS(56,-100,"/tmp/readers",0302,0600,0,0);
+    CHECK(fd >= 0);
+    CHECK(!SYS(35,-100,"/tmp/readers",0,0,0,0));
+    CHECK(SYS(64,fd,data,sizeof(data),0,0,0) == sizeof(data));
+    i64 addr = SYS(222,0,PAGE,3,0x21,-1,0);
+    CHECK(addr > 0);
+    volatile struct race *s = (void *)addr;
+    i64 children[N];
+    for (int i = 0; i < N; ++i) {
+        children[i] = SYS(220,17,0,0,0,0,0);
+        CHECK(children[i] >= 0);
+        if (children[i]) continue;
+        s->ready[i] = 1;
+        while (!s->go) SYS(124,0,0,0,0,0,0);
+        i64 start = now(2); // CLOCK_PROCESS_CPUTIME_ID excludes time waiting for a turn.
+        while (!s->done) {
+            unsigned char buf[sizeof(data)];
+            for (int j = 0; j < 8 && !s->done; ++j) {
+                CHECK(SYS(67,fd,buf,sizeof(buf),0,0,0) == sizeof(buf));
+                CHECK(buf[0] == 'a' && buf[1023] == 'z');
+                s->read[i] = 1;
+            }
+            if (now(2)-start >= 6000000) s->done = 1;
+        }
+        quit(0);
+    }
+    for (int i = 0; i < N; ++i)
+        while (!s->ready[i]) SYS(124,0,0,0,0,0,0);
+    s->go = 1;
+    for (int i = 0; i < N; ++i) reap(children[i]);
+    for (int i = 0; i < N; ++i) CHECK(s->read[i]);
+    CHECK(!SYS(57,fd,0,0,0,0,0));
+    CHECK(!SYS(215,addr,PAGE,0,0,0,0));
+    SAY("LA normal reader turns passed\n");
+}
+#endif
+
 void _start(void) {
 #ifndef __riscv
+    reader_turns();
     fd_wait_returns();
 #endif
     busy_peer();

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Check the pre-20250615 two-group run. No guest-side score or thresholds."""
+"""Check pre-20250615 performance groups. No guest-side score or thresholds."""
 import argparse
 from pathlib import Path
 import re
@@ -64,6 +64,39 @@ def lmbench(log):
     return "36/36"
 
 
+def verify_iozone(log, arch):
+    """Check each four-worker phase on pre-20250615, even in a longer run."""
+    machine = "loongarch64" if arch == "la" else "riscv64"
+    require(f"[boot] arch={machine}\n" in log, "wrong architecture")
+    require(not re.search(r"kernel panic|panicked at", log, re.I), "kernel panic")
+
+    def positive(phase, label, field, unit):
+        values = re.findall(rf"^[ \t]*{field}[ \t]*=[ \t]*(\d+(?:\.\d+)?) {unit}[ \t]*$",
+                            phase, re.M)
+        require(len(values) == 1 and float(values[0]) > 0, f"{label}: bad {field}")
+        return float(values[0])
+
+    floors = {}
+    for libc in ("musl", "glibc"):
+        path = f"/{libc}/iozone_testcode.sh"
+        tag = f"iozone-{libc} ####"
+        body, log = span(log, f"[contest] running {path}\n", f"[contest] finished {path}: exit 0\n")
+        group, _ = span(body, "#### OS COMP TEST GROUP START " + tag,
+                        "#### OS COMP TEST GROUP END " + tag)
+        phases = re.split(r"(?m)^[ \t]*Children see throughput for[ \t]+", group)[1:]
+        require(len(phases) == 20, f"{libc}: expected 20 throughput phases")
+        amounts = []
+        for index, phase in enumerate(phases, 1):
+            label = f"{libc} phase {index}"
+            require(phase.startswith("4 "), f"{label}: expected four workers")
+            positive(phase, label, r"Parent sees throughput for[ \t]+4 [^=\n]+", "kB/sec")
+            positive(phase, label, "Min throughput per process", "kB/sec")
+            amounts.append(positive(phase, label, "Min xfer", "kB"))
+        floors[libc] = min(amounts)
+    require(re.search(r"^\[contest\] finished all \d+ scripts$", log, re.M), "incomplete boot")
+    return floors
+
+
 def verify(log, arch):
     if arch == "rv":
         require(re.search(r"\bOpenSBI v1\.7\b", log), "check the SBI banner")
@@ -89,6 +122,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=("rv", "la"))
     parser.add_argument("serial", type=Path)
+    parser.add_argument("--iozone", action="store_true",
+                        help="check IOzone only and show the smallest per-worker transfer in KiB")
     args = parser.parse_args()
-    for group, data in verify(args.serial.read_text(errors="replace"), args.arch).items():
+    check = verify_iozone if args.iozone else verify
+    for group, data in check(args.serial.read_text(errors="replace"), args.arch).items():
         print(group, data)

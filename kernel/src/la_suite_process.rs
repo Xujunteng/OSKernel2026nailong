@@ -2182,9 +2182,23 @@ pub(super) fn run(
         }
         let selection = tasks.next_ready(now);
         let peer = selection.filter(|next| next.slot != tasks.active);
-        let slice_end = tasks
-            .scheduled_at
-            .saturating_add((hz / 100 / tasks.family_divisor).max(4));
+        // Short CPU bursts in one process can finish before a sibling in
+        // another address space runs at all. Bound contested ordinary
+        // turns from the original dispatch, including inline syscalls.
+        // Only do this while the address spaces fit the parked roots.
+        // A larger working set pays a page-table rebuild per eviction
+        // and already shares turns between competing process families.
+        let mut slice = hz / 100 / tasks.family_divisor;
+        if tasks.process_end <= STANDBY + 1
+            && tasks.turns.queue == DispatchQueue::GlobalOrdinary
+            && let Some(next) = peer
+            && next.queue == DispatchQueue::GlobalOrdinary
+            && tasks.slots[next.slot].vm != tasks.slots[tasks.active].vm
+            && tasks.slots[next.slot].id.parent_pid == tasks.slots[tasks.active].id.parent_pid
+        {
+            slice = slice.min(hz / 1_000);
+        }
+        let slice_end = tasks.scheduled_at.saturating_add(slice.max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
             && (next.preempt || (dispatched && preempt))
@@ -2210,7 +2224,7 @@ pub(super) fn run(
         }
         if peer.is_some() {
             // Frequent syscalls do not grant a fresh quantum. A runnable peer
-            // must receive CPU even if user code never stays in PLV3 for 10 ms.
+            // must receive CPU even if user code repeatedly leaves PLV3.
             // Switching address spaces can itself consume the poll refresh
             // interval. Allow one bounded dispatch attempt before rotating so
             // the task that can make the polled fd ready gets CPU time.
