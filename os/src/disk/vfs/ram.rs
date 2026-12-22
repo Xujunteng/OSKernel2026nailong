@@ -2993,6 +2993,7 @@ impl Ram {
         len: usize,
         now: Option<(i64, u32)>,
     ) -> Result<usize> {
+        // 直接读取调用方已验证的缓冲区。上层只能按实际写入量推进共享偏移。
         if len == 0 {
             return Ok(0);
         }
@@ -3892,6 +3893,7 @@ impl Ram {
     /// range. Detached pages with pins remain unavailable for reuse until
     /// the VM has revoked each leaf and released its resident reference.
     pub(super) fn truncate(&mut self, inode: u32, size: u64) -> Result<Option<(u64, usize)>> {
+        // 截短后再扩展不能暴露原文件尾部的数据，需同时处理跨页和页内截断。
         self.get(inode)?;
         if size > MAX_FILE_SIZE as u64 {
             return Err(EFBIG);

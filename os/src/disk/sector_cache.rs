@@ -149,6 +149,7 @@ impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
     }
 
     pub(super) fn invalidate(&mut self, sector: u64) {
+        // 介质更新后，旧扇区副本不能再命中，否则后续读取会看到写入前的数据。
         let slots = self.0.as_mut();
         let slot = &mut slots[sector as usize % slots.len()];
         if slot.sector == Some(sector) {

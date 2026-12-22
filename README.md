@@ -13,7 +13,7 @@ B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载p
 
 ## 操作系统设计与分析
 
-- [C · 比赛盘与文件系统](docs/c-storage-design.md)涵盖只读 EXT4、可写工作区、挂载回收、共享映射、IOzone 实验与[AI 工具使用说明](docs/c-storage-design.md#ai-tools)。
+- C · 比赛盘与文件系统（[Word 正文](docs/c-storage-design.docx) · [在线阅读](docs/c-storage-design.md)）涵盖只读 EXT4、可写工作区、挂载回收、共享映射、IOzone 实验与[AI 工具使用说明](docs/c-storage-design.md#ai-tools)。
 
 ## Ubuntu快速复现
 

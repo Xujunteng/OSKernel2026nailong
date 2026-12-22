@@ -5697,6 +5697,7 @@ impl FileState {
     /// Check the open description and notification state once per batch.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     fn populate_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
+        // 只缓存符合条件的普通 RAM 文件。返回 false 表示转入通用路径，不能当作传输完成。
         let slot = self.fd(fd)?.slot();
         let file = *self.files[slot].as_ref().expect("open description");
         if file.flags & (O_PATH | O_DIRECT | O_SYNC | O_ASYNC) != 0
@@ -5779,6 +5780,7 @@ impl FileState {
         offset: Option<i64>,
         timestamp: impl FnOnce() -> Option<(i64, u32)>,
     ) -> Result<Option<usize>> {
+        // 读文件会写入用户缓冲区，须验证写权限。描述符或映射变化后不能沿用旧缓存。
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
@@ -5830,6 +5832,7 @@ impl FileState {
         fsize_limit: usize,
         timestamp: impl FnOnce() -> Option<(i64, u32)>,
     ) -> Result<Option<usize>> {
+        // 写文件需验证用户缓冲区的读权限。定位写使用显式偏移，不改变共享位置。
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
@@ -5884,6 +5887,7 @@ impl FileState {
         fsize_limit: usize,
         timestamp: impl FnOnce() -> Option<(i64, u32)>,
     ) -> Result<Option<usize>> {
+        // 每个分段都要按传输方向验权，首段可访问并不保证后续页面也可访问。
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }

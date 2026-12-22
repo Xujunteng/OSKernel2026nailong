@@ -87,6 +87,7 @@ impl<D: ReadAt> ReadAt for Volume<D> {
     }
 
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        // 先检查分区相对范围，再加起始扇区偏移。长度溢出也视为越界，避免读到相邻分区。
         if offset
             .checked_add(bytes.len() as u64)
             .is_none_or(|end| end > self.size_bytes())

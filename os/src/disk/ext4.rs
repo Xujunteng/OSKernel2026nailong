@@ -886,6 +886,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
     }
 
     pub fn resolve(&mut self, base: u32, path: &str, follow: bool) -> Result<Metadata, Error> {
+        // 相对路径从指定目录开始。最后一级是否跟随符号链接由具体文件操作决定。
         if path.is_empty() || path.len() > 4096 || path.contains('\0') {
             return Err(Error::InvalidPath);
         }
@@ -1022,6 +1023,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
     }
 
     fn read_data(&mut self, inode: &Inode, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
+        // 按文件长度裁剪请求，越过文件尾时返回零字节。文件内部的空洞仍计入读取长度。
         let count = inode
             .metadata
             .size

@@ -332,6 +332,7 @@ impl FileState {
     }
 
     pub(crate) fn release_mapping(&mut self, source: &MappingSource) {
+        // 映射可能比原 fd 活得更久。按映射键释放，避免误伤复用同一 fd 的新文件。
         let Some(index) = self.mapping_refs.iter().position(|r| r.key == source.key) else {
             return;
         };

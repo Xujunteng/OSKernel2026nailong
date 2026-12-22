@@ -1714,6 +1714,7 @@ impl FileState {
     }
 
     fn instance_busy_excluding(&self, id: u32, ignore_children: &[u32]) -> bool {
+        // 工作目录、打开文件和映射仍可持有挂载，不能只检查子挂载。
         self.files.iter().flatten().any(|open| open.mount == id)
             || self
                 .paths
@@ -2219,6 +2220,7 @@ impl FileState {
     }
 
     fn detach_instance(&mut self, id: u32) {
+        // 解除原目录的挂载关系，让路径可立即复用。旧引用仍通过实例编号访问原对象。
         self.detach_from_peer_group(id);
         let Some(m) = self.instances.iter_mut().find(|m| m.id == id) else {
             return;
@@ -2259,6 +2261,7 @@ impl FileState {
     }
 
     pub(super) fn reap_detached(&mut self) {
+        // 跳过仍忙的后端，继续尝试其余候选。成功释放后重新计算依赖，整轮无进展才退出。
         loop {
             let mut candidates = Vec::new();
             for m in self.instances.iter().rev() {
