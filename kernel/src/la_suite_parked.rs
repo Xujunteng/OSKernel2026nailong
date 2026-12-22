@@ -219,6 +219,7 @@ impl<const N: usize> Parked<N> {
             *dest = live & !exclude;
         }
         Scan {
+            current: 0,
             ready,
             pos: 0,
             words,
@@ -251,6 +252,9 @@ impl<const N: usize> Iterator for Eligible<N> {
 }
 
 struct Scan<const N: usize> {
+    // The cursor advances when a word is loaded. Drain its remaining
+    // bits locally before advancing or wrapping to the starting word.
+    current: u64,
     ready: [u64; N],
     pos: usize,
     words: usize,
@@ -261,21 +265,19 @@ impl<const N: usize> Iterator for Scan<N> {
     type Item = usize;
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
+        while self.current == 0 {
             if self.pos >= self.words {
                 let (word, bits) = self.wrap.take()?;
                 self.ready[word] = bits;
                 self.pos = 0;
                 self.words = word + 1;
             }
-            let bits = &mut self.ready[self.pos];
-            if *bits != 0 {
-                let first = bits.trailing_zeros() as usize;
-                *bits &= *bits - 1;
-                return Some(self.pos * 64 + first);
-            }
+            self.current = self.ready[self.pos];
             self.pos += 1;
         }
+        let first = self.current.trailing_zeros() as usize;
+        self.current &= self.current - 1;
+        Some((self.pos - 1) * 64 + first)
     }
 }
 
@@ -461,6 +463,31 @@ mod tests {
         set.clear();
         assert!(!snapshot.any(|n| n == 0 || n == 63));
         assert_eq!(set.events(64, 440..440).count(), 64);
+    }
+
+    #[test]
+    fn multiword_rotation_keeps_the_snapshot_across_a_wrap() {
+        let mut parked = Parked::<7>::default();
+        for slot in [0, 65, 67, 127, 128, 416] {
+            parked.sleep(slot, true);
+        }
+        let mut scan = parked.rotated(130, 416..420, 66);
+        assert_eq!(scan.next(), Some(66));
+        // Reservations, wakes and new sleepers affect the next scan only.
+        parked.clear();
+        parked.sleep(68, false);
+        let rest = (67..130)
+            .chain(416..420)
+            .chain(0..66)
+            .filter(|i| ![0, 65, 67, 127, 128, 416].contains(i));
+        assert!(scan.by_ref().eq(rest));
+        assert_eq!(scan.next(), None);
+        assert_eq!(scan.next(), None);
+        assert!(
+            parked
+                .rotated(130, 416..420, 66)
+                .eq((66..130).chain(416..420).chain(0..66).filter(|i| *i != 68))
+        );
     }
 
     #[test]
