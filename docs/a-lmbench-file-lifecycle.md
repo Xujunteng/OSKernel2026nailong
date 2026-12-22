@@ -2,7 +2,24 @@
 
 基线为 [99018475](https://github.com/Xujunteng/OSKernel2026nailong/commit/99018475bdfafd043d9b3bca430ccda6b67ab548)，RV 延续 rCore ch5，LA 使用团队的独立单核实现。两边共用 VFS。以下均为本地原盘结果，官网得分需要另行送评。
 
-## 12 月 22 日复核 #134
+## 12 月 22 日追加复测，普通进程轮转
+
+上一轮发现 RV 四进程在 26 个阶段存在零传输，LA glibc 的 pread 也比主线慢约 13%。这次针对竞争的普通进程调整时间片，未改变 FIFO、单任务、时钟频率或测试限时。参考 [Linux 的调度粒度说明](https://docs.kernel.org/scheduler/sched-design-CFS.html)，在本队的普通就绪队列中实现，没有移入外部调度器代码。
+
+- RV 在至多 8 个任务竞争时，若队首是同父、不同线程组且可调度的普通进程，使用 1 ms 时间片。其他情况保持原来的队列长度计算。一个进程的线程不会单凭共享父进程触发该规则。
+- LA 保持同父、不同地址空间、普通队列和页表可驻留的判定，竞争时的上限从 1 ms 调为 1.6 ms。对照中 2 ms 的四读阶段中位数只有约 36969 kB/s，0.8 ms 为 40976 kB/s，1.6 ms 为 42113 kB/s。该粒度也保留了原有更短的进程家族份额。
+- 扩展 `make test-platform-waits` 的四读者探针到 RV。在原 RV 内核上有读者未能完成首次读取，触发 `s->read[i]` 断言。修订版两端都完成读者、阻塞、唤醒和回收检查。另跑两端 FIFO、resident、trap，均退出 0。
+
+每个架构用同一 ELF 冷启动三次，仍为下文的只读原盘、QEMU 9.2.1 和原时钟。LA 仅在对照副本叠加 #135。诊断检出只在排序前保留 `iozone`、`cyclictest` 和 `lmbench` 三组原脚本，未改参数。每轮六个脚本全部退出 0，QEMU 正常结束。IOzone 逐段核对四个进程，下面为三轮结果。
+
+| 架构 | 零传输阶段（每轮） | 三轮最小传输 KiB | 40 阶段父进程吞吐中位数 kB/s | glibc 第 18 阶段 pread 中位数 kB/s |
+| --- | ---: | ---: | ---: | ---: |
+| RV | 0/40 | 920 | 86489 | 95052 |
+| LA | 0/40 | 891 | 39534 | 42435 |
+
+LA glibc pread 高于原整盘主线 41994 kB/s。每轮两个架构、两种 libc 各取得 36/36 项 lmbench 有效读数，带载 P8 均为八个线程有采样，Hackbench 终止及用时记录齐全。LA glibc 带载 P8 的各线程最大延迟均值分别为 788.875、902.5、1420.125 微秒，仍有波动。三轮均为定向回归，不替代下文上一版的完整原序。复现时按下文启动命令各保存串口，分别执行 `python3 scripts/verify_a_perf.py rv rv.log --iozone` 与 `python3 scripts/verify_a_perf.py la la.log --iozone`。
+
+## 12 月 22 日复核 #134（上一版 5d28483a）
 
 本节对应 [B 的反馈](https://github.com/Xujunteng/OSKernel2026nailong/pull/134#issuecomment-7940596844)。以下「主线」为 `99018475`，「旧版」为 `19058a6b`，「修订版」包含 [LA 轮转](https://github.com/Xujunteng/OSKernel2026nailong/commit/2c91ab5e14c60c06b780b96f8091b3235dd3c05b)和[共享文件映射回退](https://github.com/Xujunteng/OSKernel2026nailong/commit/6f4067ec116fcdb929691529befabe19aac50bc6)。三个 LA 性能构建都叠加 [#135 的 39162033](https://github.com/Xujunteng/OSKernel2026nailong/commit/391620339c27ad585041db9fa5c59c33eab6d6ff)，只做同补丁联调。#134 不包含 RTC 代码。RV 直接测各版。QEMU、只读盘和时钟参数同下文，默认组限时保持 IOzone 240 秒、lmbench 1300 秒、LTP 1200 秒，LTP 单项 12 秒。
 

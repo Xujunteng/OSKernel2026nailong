@@ -2196,7 +2196,8 @@ pub(super) fn run(
             && tasks.slots[next.slot].vm != tasks.slots[tasks.active].vm
             && tasks.slots[next.slot].id.parent_pid == tasks.slots[tasks.active].id.parent_pid
         {
-            slice = slice.min(hz / 1_000);
+            // Leave room for the cost of switching parked roots (1.6 ms).
+            slice = slice.min(hz / 625);
         }
         let slice_end = tasks.scheduled_at.saturating_add(slice.max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;

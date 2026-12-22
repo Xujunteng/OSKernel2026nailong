@@ -211,7 +211,7 @@ static void fd_wait_returns(void) {
     SAY("LA fd wait returns passed\n");
 }
 #endif
-#ifndef __riscv
+
 // Release normal readers together. A first finisher that only needs a
 // short CPU burst must not be the only reader to receive a turn.
 static void reader_turns(void) {
@@ -251,9 +251,8 @@ static void reader_turns(void) {
     for (int i = 0; i < N; ++i) CHECK(s->read[i]);
     CHECK(!SYS(57,fd,0,0,0,0,0));
     CHECK(!SYS(215,addr,PAGE,0,0,0,0));
-    SAY("LA normal reader turns passed\n");
+    SAY(ARCH " normal reader turns passed\n");
 }
-#endif
 
 // Two single-page holes cannot hold a two-page file mapping. The file
 // must stay shared across fork and close, and unmap must release it.
@@ -295,8 +294,8 @@ static void fragmented_file(void) {
 }
 
 void _start(void) {
-#ifndef __riscv
     reader_turns();
+#ifndef __riscv
     fd_wait_returns();
 #endif
     fragmented_file();

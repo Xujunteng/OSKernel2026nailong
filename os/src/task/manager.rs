@@ -648,10 +648,34 @@ pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
 
 #[cfg(feature = "disk-suite")]
 pub(super) fn ordinary_slice_end() -> usize {
-    // Aim for a 40 ms rotation. Cap the overhead of very long queues
-    // and leave the normal 10 ms slice alone on small workloads.
-    let count = TASK_MANAGER.exclusive_access().ready_queue.len() + 1;
-    let duration = timer::frequency() / (25 * count).clamp(timer::TICKS_PER_SEC, 500);
+    // Long queues still aim for a 40 ms rotation with a 2 ms lower
+    // bound. In a small group a worker can finish a short burst before
+    // another process even starts. Cap only those competing turns.
+    let manager = TASK_MANAGER.exclusive_access();
+    let count = manager.ready_queue.len() + 1;
+    let siblings = count <= 8
+        && manager.ready_queue.front().is_some_and(|peer| {
+            let Some(task) = super::processor::current_task() else {
+                return false;
+            };
+            if task.tgid() == peer.group || peer.parent == 0 {
+                return false;
+            }
+            let inner = peer.inner_exclusive_access();
+            inner.scheduling.priority == 0
+                && inner.signals.can_dispatch()
+                && task
+                    .inner_exclusive_access()
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.as_ptr() as usize == peer.parent)
+        });
+    let rate = if siblings {
+        1_000
+    } else {
+        (25 * count).clamp(timer::TICKS_PER_SEC, 500)
+    };
+    let duration = timer::frequency() / rate;
     timer::get_time().saturating_add(duration.max(1))
 }
 
