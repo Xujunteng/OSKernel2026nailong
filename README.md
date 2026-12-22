@@ -11,6 +11,10 @@ B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载p
 
 赛事为2026中西部与华南区域赛；内核实现入口为[26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。原26OS_ZXHNF是功能挑战。规则已确认/历史参考/待确认见[调研](docs/research.md)；GitHub协作不替代赛事GitLab接入。
 
+## 操作系统设计与分析
+
+- [C · 比赛盘与文件系统](docs/c-storage-design.md)涵盖只读 EXT4、可写工作区、挂载回收、共享映射、IOzone 实验与[AI 工具使用说明](docs/c-storage-design.md#ai-tools)。
+
 ## Ubuntu快速复现
 
 ```bash
