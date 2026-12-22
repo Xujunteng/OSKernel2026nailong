@@ -255,11 +255,51 @@ static void reader_turns(void) {
 }
 #endif
 
+// Two single-page holes cannot hold a two-page file mapping. The file
+// must stay shared across fork and close, and unmap must release it.
+static void fragmented_file(void) {
+#ifdef __riscv
+    enum { ARENA = 128 << 20 };
+#else
+    enum { ARENA = 48 << 20 };
+#endif
+    enum { PAGE = 4096 };
+    i64 base = SYS(222,0,ARENA,1,0x22,-1,0); // private, read-only, untouched
+    CHECK(base > 0);
+    CHECK(!SYS(215,base,PAGE,0,0,0,0));
+    CHECK(!SYS(215,base+2*PAGE,PAGE,0,0,0,0));
+    i64 fd = SYS(56,-100,"/tmp/spill",0302,0600,0,0);
+    CHECK(fd >= 0);
+    CHECK(!SYS(46,fd,3*PAGE,0,0,0,0));
+    CHECK(!SYS(35,-100,"/tmp/spill",0,0,0,0));
+    i64 addr = SYS(222,0,2*PAGE,3,1,fd,PAGE);
+    CHECK(addr > 0 && (addr+2*PAGE <= base || addr >= base+ARENA));
+    volatile unsigned char *mem = (void *)addr;
+    mem[0] = 17;
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!SYS(57,fd,0,0,0,0,0));
+        CHECK(mem[0] == 17 && mem[PAGE] == 0);
+        mem[PAGE] = 41;
+        quit(0);
+    }
+    reap(pid);
+    unsigned char value = 0;
+    CHECK(SYS(67,fd,&value,1,2*PAGE,0,0) == 1 && value == 41);
+    CHECK(!SYS(57,fd,0,0,0,0,0));
+    CHECK(mem[0] == 17 && mem[PAGE] == 41);
+    CHECK(!SYS(215,addr,2*PAGE,0,0,0,0));
+    CHECK(!SYS(215,base,ARENA,0,0,0,0));
+    SAY(ARCH " fragmented file passed\n");
+}
+
 void _start(void) {
 #ifndef __riscv
     reader_turns();
     fd_wait_returns();
 #endif
+    fragmented_file();
     busy_peer();
     idle_turns();
     int failed = selector();

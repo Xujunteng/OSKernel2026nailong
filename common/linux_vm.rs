@@ -456,8 +456,9 @@ impl VmLayout {
                     && prot == usize::from(RW)
                     && flags == (MAP_PRIVATE | MAP_ANONYMOUS)));
         let capacity = self.limit - HEAP_PAGES;
-        // Keep small file mappings in the ordinary arena. Oversize shared
-        // files and fixed replacements in the high window use lazy file pages.
+        // Prefer ordinary holes for small shared files. An oversized file,
+        // or one with no contiguous hole below, can use the same bounded
+        // file reservation. Fixed requests must never move to another address.
         let sparse_file = shared && flags & MAP_ANONYMOUS == 0 && self.can_reserve();
         if ((sparse || sparse_file) && fixed && addr >= reservations::START)
             || (sparse_file && !fixed && count > capacity)
@@ -519,7 +520,7 @@ impl VmLayout {
                 }
             }
             let Some(page) = start else {
-                if fallback {
+                if fallback || sparse_file {
                     return self.map_sparse(args, count, map);
                 }
                 return ENOMEM;
@@ -953,6 +954,47 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_shared_files_spill_without_replacing_low_pages() {
+        let mut vm = VmLayout::new(BASE);
+        let low = BASE + HEAP_PAGES * PAGE;
+        let high = reservations::START;
+        let whole = args(0, MMAP_PAGES * PAGE, MAP_PRIVATE);
+        assert_eq!(vm.mmap(whole, |_, _, _| Ok(())), low as isize);
+        for page in [0, 2] {
+            assert_eq!(vm.munmap(low + page * PAGE, PAGE, |_| {}), 0);
+        }
+        let request = [0, 2 * PAGE, 3, MAP_SHARED, 7, PAGE];
+        assert_eq!(vm.mmap(request, |_, _, _| Err(-9)), -9);
+        assert_eq!(vm.page_prot(high), None);
+        let mut fixed = request;
+        fixed[0] = low;
+        fixed[3] |= MAP_FIXED_NOREPLACE;
+        assert_eq!(vm.mmap(fixed, |_, _, _| panic!()), EEXIST);
+        assert_eq!(
+            vm.mmap(request, |range, prot, file| {
+                assert_eq!(range, high..high + 2 * PAGE);
+                assert_eq!(prot, RW);
+                assert_eq!(
+                    file,
+                    Some(FileMapping {
+                        fd: 7,
+                        offset: PAGE,
+                        shared: true
+                    })
+                );
+                Ok(())
+            }),
+            high as isize
+        );
+        assert!(vm.page_shared(high + PAGE));
+        assert_eq!(vm.page_prot(low + PAGE), Some(RW));
+        assert_eq!(vm.munmap(high, 2 * PAGE, |_| {}), 0);
+        assert_eq!(vm.page_prot(high), None);
+        assert_eq!(vm.munmap(low + PAGE, PAGE, |_| {}), 0);
+        assert_eq!(vm.mmap(request, |_, _, _| Ok(())), low as isize);
+    }
+
+    #[test]
     fn sparse_fallback_is_transactional_and_keeps_normal_holes_first() {
         let mut vm = VmLayout::new(BASE);
         let low = BASE + HEAP_PAGES * PAGE;
@@ -962,7 +1004,7 @@ mod tests {
         let read = [0, PAGE, 1, MAP_PRIVATE | MAP_ANONYMOUS, usize::MAX, 0];
         assert_eq!(vm.mmap(read, |_, _, _| Err(-5)), -5);
         assert_eq!(vm.page_prot(high), None);
-        for flags in [MAP_SHARED | MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED] {
+        for flags in [MAP_SHARED | MAP_ANONYMOUS, MAP_PRIVATE] {
             assert_eq!(
                 vm.mmap([0, PAGE, 1, flags, 3, 0], |_, _, _| panic!()),
                 ENOMEM
