@@ -7,6 +7,12 @@
 | RV64 | ch5的Sv39、trap、内嵌用户ELF、fork/exec/wait/exit；正式构建从比赛盘串行启动测试，教学构建可运行 forkexec |
 | LA64 | 使用独立的 LoongArch 用户态执行路径，从比赛盘启动测试 |
 
+**双架构平台设计与验证（成员 A）**
+
+[Word 报告](docs/a-platform-design.docx) · [在线阅读](docs/a-platform-design.md) · [AI 工具使用说明](docs/a-platform-design.md#ai-tools) · [来源与许可](THIRD_PARTY.md)
+
+报告以 `8057545c` 为基线，说明 RV64 与 LA64 的启动、地址转换、异常返回和调度。[验证记录](docs/a-platform-evidence.md) 收录历史盘串口节选、镜像与内核摘要及宿主测试，正式成绩以赛事平台记录为准。
+
 B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载pre-20250615盘内 /musl/basic/write，执行write/exit并关机；见[B首题与限制](docs/b-first-case.md)。这是历史镜像本地验证，尚无2026官方平台成绩。教学程序仍是上游复用。
 
 赛事为2026中西部与华南区域赛；内核实现入口为[26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。原26OS_ZXHNF是功能挑战。规则已确认/历史参考/待确认见[调研](docs/research.md)；GitHub协作不替代赛事GitLab接入。

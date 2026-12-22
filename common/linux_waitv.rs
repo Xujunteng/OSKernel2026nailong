@@ -38,6 +38,8 @@ pub(crate) fn collect<K>(
         }
         descriptors.push((address, flags & 128 != 0, value as u32));
     }
+    // 所有描述符通过格式检查后才解析等待键。保留原顺序，使唤醒下标对应用户数组。
+    // 任何一项的值已改变就放弃整组，调用方不会拿到部分可入队的键。
     let mut keys = Vec::new();
     keys.try_reserve_exact(count).map_err(|_| -12isize)?;
     for (address, private, expected) in descriptors {

@@ -37,6 +37,8 @@ impl RtWindow {
             self.end = now.saturating_add(self.period - (now - self.end) % self.period);
             self.used = 0;
         }
+        // since 记录上一次开始计费的时刻。跨窗口时只扣本窗口内的重叠部分，
+        // 再按新的调度状态决定是否继续计费，避免把睡眠时间算入实时预算。
         if let Some(start) = self.since {
             self.used += now.saturating_sub(start.max(self.end - self.period));
         }

@@ -247,6 +247,7 @@ unsafe fn enter(
                     1 | 2 | 4 if faults < 32 && fault(space, context.badv, code != 1) => {
                         // No syscall result, PC advance or register edits on a fault.
                         // PLV3 can retry only after the old hardware pair is gone.
+                        // 补页后先让旧的成对 TLB 项失效。保留异常现场，下一次进入用户态重试原指令。
                         invalidate_pair(context.badv);
                         changed = true;
                         faults += 1;

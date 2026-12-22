@@ -102,6 +102,7 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
         Trap::Exception(Exception::UserEnvCall) => {
             // jump to next instruction anyway
             let mut cx = current_trap_cx();
+            // 先把返回点放在 ecall 之后。若信号处理要求重启调用，下方再回退到这条指令。
             cx.sepc += 4;
             let id = cx.x[17];
             // get system call return value
@@ -157,6 +158,7 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                         stval,
                         access,
                     ) {
+                        // 缺页时访存指令尚未完成。保留原 sepc，让处理器在新映射上重试。
                         resume_user(access == 2);
                     }
                 }

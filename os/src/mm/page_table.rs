@@ -455,6 +455,8 @@ pub(crate) fn check_user_range(
     len: usize,
     access: UserAccess,
 ) -> bool {
+    // 先检查整个区间是否越界，再按实际读写方向逐页检查。首尾页即使都可访问，
+    // 中间仍可能有缺页或只读页。检查结果只适用于当前映射。
     let Some(end) = user_buffer_end(start, len) else {
         return false;
     };

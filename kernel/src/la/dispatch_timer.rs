@@ -14,6 +14,8 @@ impl DispatchTimer {
     /// particular, a newly runnable peer can shorten a long sleep deadline.
     pub(crate) fn arm_until(&mut self, deadline: u64) {
         let now = ticks();
+        // 较早的中断只会让调度器提前复查。若新截止点更早，或旧定时器已到期，
+        // 必须重新编程，否则新唤醒可能被推迟或丢失。
         if self.armed_until.is_some_and(|t| now < t && t <= deadline) {
             return;
         }

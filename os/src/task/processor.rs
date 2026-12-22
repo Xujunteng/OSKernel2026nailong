@@ -134,6 +134,8 @@ fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
 
 #[cfg(feature = "disk-suite")]
 fn dispatch_deadline(slice_armed: bool, priority: i32) -> usize {
+    // 即使普通任务仍有时间片，较早的唤醒也需要中断。把适用的截止时间取最小值，
+    // 避免把短睡眠推迟到下一次轮转，同时不越过用例限时。
     let mut deadline = super::disk_suite::case_deadline();
     if let Some(wake) = super::manager::dispatch_wake(priority) {
         deadline = deadline.min(wake);
