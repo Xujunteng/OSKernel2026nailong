@@ -100,7 +100,7 @@ impl Calendar {
     }
 }
 
-fn sample() -> Option<(Calendar, u32)> {
+fn sample(mut read: impl FnMut(usize) -> u32) -> Option<(Calendar, u32)> {
     for _ in 0..8 {
         // The registers do not latch each other. A second transition also
         // covers month and year rollovers, so retry if the calendar changed.
@@ -114,33 +114,60 @@ fn sample() -> Option<(Calendar, u32)> {
     None
 }
 
+/// Calibrate at a TOY second edge. RDTIME only bounds the wait, never
+/// supplies UTC or the fractional part of a timestamp.
+fn calibrate(
+    frequency: Option<u64>,
+    mut ticks: impl FnMut() -> u64,
+    mut read: impl FnMut(usize) -> u32,
+) -> Option<u32> {
+    let hz = frequency.filter(|&hz| hz != 0)?;
+    let timeout = hz.checked_mul(2)?;
+    // Poll about every 10 us, less than one LS7A counter tick (30.5 us).
+    let spacing = hz.div_ceil(100_000);
+    let start = ticks();
+    let first = read(COUNTER);
+    let mut previous = read(CALENDAR);
+    let mut elapsed = 0u64;
+    loop {
+        let next = elapsed.checked_add(spacing)?;
+        // Bound a stalled RDTIME separately. Each successful poll must
+        // advance by at least spacing, even if the raw counter wraps.
+        elapsed = (0..65_536).find_map(|_| {
+            core::hint::spin_loop();
+            let now = ticks().wrapping_sub(start);
+            (now >= next).then_some(now)
+        })?;
+        if elapsed >= timeout {
+            return None;
+        }
+        let calendar = read(CALENDAR);
+        if calendar != previous {
+            let (date, counter) = sample(&mut read)?;
+            if counter != first {
+                return Some(counter.wrapping_sub((date.unix_seconds() as u32).wrapping_mul(HZ)));
+            }
+            // An immediate edge may precede the first counter tick. Require
+            // evidence of progress before advertising subsecond precision.
+            previous = calendar;
+        }
+    }
+}
+
 pub fn init() {
     // SAFETY: preserve other control bits and enable both readout clocks.
     unsafe { write_volatile((BASE + CONTROL) as *mut u32, read(CONTROL) | ENABLE) };
-    // Align the free-running counter to a UTC second once at boot. QEMU's
-    // TOY subsecond field is always zero. No user syscall waits for this edge.
-    let initial = read(CALENDAR);
-    let start = read(COUNTER);
-    // A stopped oscillator cannot hold up boot. With the normal stable QEMU
-    // RTC the first new second arrives within 32768 counter ticks.
-    for _ in 0..8_000_000 {
-        if read(CALENDAR) != initial {
-            if let Some((date, counter)) = sample() {
-                let phase = counter.wrapping_sub((date.unix_seconds() as u32).wrapping_mul(HZ));
-                COUNTER_OFFSET.store(u64::from(phase), Ordering::Relaxed);
-            }
-            return;
-        }
-        if read(COUNTER).wrapping_sub(start) > HZ * 2 {
-            break;
-        }
-        core::hint::spin_loop();
+    #[cfg(target_arch = "loongarch64")]
+    {
+        use super::constant_clock::{frequency, ticks};
+        let phase = calibrate(frequency(), ticks, read);
+        COUNTER_OFFSET.store(phase.map_or(u64::MAX, u64::from), Ordering::Relaxed);
     }
 }
 
 /// UTC calendar for RTC_RD_TIME, read directly from the enabled device.
 pub fn read_time() -> Option<[u8; 36]> {
-    let (date, _) = sample()?;
+    let (date, _) = sample(read)?;
     Some(date.rtc_time())
 }
 
@@ -163,10 +190,17 @@ pub(crate) fn disciplined_nanoseconds() -> Option<u64> {
 }
 
 pub fn rtc_nanoseconds() -> Option<u64> {
-    let (date, counter) = sample()?;
-    let seconds = date.unix_seconds();
+    let (date, counter) = sample(read)?;
+    timestamp(
+        date.unix_seconds(),
+        counter,
+        COUNTER_OFFSET.load(Ordering::Relaxed),
+    )
+}
+
+fn timestamp(seconds: u64, counter: u32, phase: u64) -> Option<u64> {
     let ns = seconds.checked_mul(1_000_000_000)?;
-    let Ok(offset) = u32::try_from(COUNTER_OFFSET.load(Ordering::Relaxed)) else {
+    let Ok(offset) = u32::try_from(phase) else {
         // Whole-second calendar time still works when calibration failed.
         return Some(ns);
     };
@@ -236,5 +270,97 @@ mod tests {
         ] {
             assert!(Calendar::decode(2100, raw).is_none());
         }
+    }
+
+    #[test]
+    fn calibrates_on_a_real_edge_across_both_counter_wraps() {
+        use core::cell::Cell;
+        let tick = Cell::new(0u64);
+        let phase = calibrate(
+            Some(100_000),
+            || {
+                let t = tick.get();
+                tick.set(t + 1);
+                (u64::MAX - 50_000).wrapping_add(t)
+            },
+            |reg| {
+                let t = tick.get() - 1;
+                match reg {
+                    CALENDAR => toy(1, 1, 0, 0, (t / 100_000) as u32),
+                    YEAR => 70,
+                    COUNTER => ((t * u64::from(HZ) / 100_000) as u32).wrapping_sub(1),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert_eq!(phase, Some(u32::MAX));
+        assert_eq!(tick.get(), 100_001);
+    }
+
+    #[test]
+    fn invalid_frequency_or_a_stopped_clock_cannot_block_boot() {
+        for hz in [None, Some(0), Some(u64::MAX)] {
+            assert_eq!(calibrate(hz, || unreachable!(), |_| unreachable!()), None);
+        }
+        let mut calls = 0;
+        let stuck = || {
+            calls += 1;
+            assert!(calls < 70_000);
+            10
+        };
+        assert_eq!(calibrate(Some(100_000_000), stuck, |_| 0), None);
+
+        // Stop either half of the RTC while RDTIME continues to advance.
+        for frozen in [CALENDAR, COUNTER] {
+            let t = core::cell::Cell::new(0);
+            let phase = calibrate(
+                Some(10),
+                || {
+                    assert!(t.get() <= 20);
+                    t.set(t.get() + 1);
+                    t.get() - 1
+                },
+                |reg| {
+                    let value = if reg == frozen { 0 } else { t.get() as u32 };
+                    match reg {
+                        CALENDAR => toy(1, 1, 0, 0, value / 10),
+                        YEAR => 70,
+                        COUNTER => value,
+                        _ => unreachable!(),
+                    }
+                },
+            );
+            assert_eq!(phase, None);
+            assert_eq!(t.get(), 21);
+        }
+    }
+
+    #[test]
+    fn a_torn_new_year_sample_retries_all_registers() {
+        let old = toy(12, 31, 23, 59, 59);
+        let new = toy(1, 1, 0, 0, 0);
+        let mut values = [old, 99, u32::MAX, new, new, 100, 0, new].into_iter();
+        let (date, counter) = sample(|_| values.next().unwrap()).unwrap();
+        assert_eq!((date.unix_seconds(), counter), (946684800, 0));
+        let mut word = 0;
+        assert!(
+            sample(|_| {
+                word += 1;
+                word
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn timestamps_clamp_skew_and_keep_whole_seconds_on_failure() {
+        let phase = u64::from(u32::MAX);
+        assert_eq!(timestamp(0, u32::MAX, phase), Some(0));
+        assert_eq!(timestamp(0, 0, phase), Some(30_517));
+        assert_eq!(timestamp(0, HZ, phase), Some(999_969_482));
+        assert_eq!(timestamp(1, HZ - 2, phase), Some(1_000_000_000));
+        assert_eq!(timestamp(1, HZ, phase), Some(1_000_030_517));
+        assert_eq!(timestamp(1, HZ, u64::MAX), Some(1_000_000_000));
+        assert_eq!(timestamp(u64::MAX, 0, phase), None);
     }
 }

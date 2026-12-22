@@ -51,6 +51,8 @@ RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时
 
 第二周双题集成沿用本队 B 的 ELF 校验、系统调用与串行运行策略，以及 C 的只读块设备和 EXT4。RV 的引导批次复用 rCore ch5 进程与调度接口，LA 的磁盘执行复用 A 的共享 trap、分页和 BAR/DMA。两架构的 ELF 均从固定历史原盘读取，镜像和样本的摘要见 `tools/*fixture.json`。
 
+2026-12-21，B 根据 A 的 LS7A 实时钟诊断和团队实验补丁，使用 Codex 辅助修订启动校时及[独立回归](scripts/test-b-la-rtc.sh)。沿用本队 `constant_clock` 计数器限制等待时间，UTC 与亚秒仍取自 LS7A。A 的方案参考了 [SapientOS 的单调时钟截止时间](https://gitlab.eduxiji.net/T2026104869913133/oskernel2026-t2026104869913133/-/blob/3f6c951701f0bd54124fdcaaf9e0fb73ca04d986/arch/loongarch64/clock.c#L111-157)。本轮核对了 [QEMU 9.2.1 的 RTC 寄存器](https://github.com/qemu/qemu/blob/v9.2.1/hw/rtc/ls7a_rtc.c)。新增实现和探针沿用 GPL-3.0-only，未移入外队源码、判分脚本或新增依赖。
+
 ## 工程与工具
 
 团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。
