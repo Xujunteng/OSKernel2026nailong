@@ -318,6 +318,7 @@ pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
             | TaskStatus::Sleeping
             | TaskStatus::WaitingForChild
             | TaskStatus::WaitingForSignal(_)
+            | TaskStatus::WaitingForVector(_)
             | TaskStatus::WaitingForFutex { .. }
     );
     if parked {
@@ -576,16 +577,22 @@ impl TaskManager {
         let mut count = 0;
         let mut i = 0;
         while i < self.sleeping.len() && count < maximum {
-            if !matches!(&self.sleeping[i].1.inner_exclusive_access().task_status,
-                         TaskStatus::WaitingForFutex { key: parked, mask: interest } if parked == key && interest & mask != 0)
-            {
+            let index = match &self.sleeping[i].1.inner_exclusive_access().task_status {
+                TaskStatus::WaitingForFutex {
+                    key: parked,
+                    mask: interest,
+                } if parked == key && interest & mask != 0 => Some(0),
+                TaskStatus::WaitingForVector(keys) => keys.iter().position(|k| k == key),
+                _ => None,
+            };
+            let Some(index) = index else {
                 i += 1;
                 continue;
-            }
+            };
             let (_, waiter) = self.sleeping.remove(i).unwrap();
             let mut inner = waiter.inner_exclusive_access();
             inner.task_status = TaskStatus::Ready;
-            inner.futex_woken = true;
+            inner.futex_woken = Some(index as u8);
             drop(inner);
             self.add(waiter);
             count += 1;
@@ -618,9 +625,12 @@ pub(super) fn requeue_futex(
             break;
         }
         let mut inner = waiter.inner_exclusive_access();
-        if let TaskStatus::WaitingForFutex { key, .. } = &mut inner.task_status
-            && key == source
-        {
+        let key = match &mut inner.task_status {
+            TaskStatus::WaitingForFutex { key, .. } if key == source => Some(key),
+            TaskStatus::WaitingForVector(keys) => keys.iter_mut().find(|k| *k == source),
+            _ => None,
+        };
+        if let Some(key) = key {
             *key = destination.clone();
             moved += 1;
         }

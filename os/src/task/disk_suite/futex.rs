@@ -81,17 +81,61 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
     if unsafe { value_ptr.read_volatile() } != val as u32 {
         return -11; // EAGAIN
     }
+    park(
+        TaskStatus::WaitingForFutex { key, mask },
+        deadline,
+        arg4 == 0,
+    )
+}
+
+pub(crate) fn waitv(args: [usize; 6]) -> isize {
+    let count = match crate::linux_waitv::validate(args) {
+        Ok(count) => count,
+        Err(e) => return e,
+    };
+    let deadline = if args[3] == 0 {
+        manager::SleepDeadline::counter(usize::MAX)
+    } else {
+        let timeout = if args[4] as u32 == 0 {
+            Timeout::AbsoluteRealtime
+        } else {
+            Timeout::AbsoluteMonotonic
+        };
+        match timeout.deadline(args[3]) {
+            Ok(end) => end,
+            Err(e) => return e,
+        }
+    };
+    let token = crate::task::current_user_token();
+    let keys = crate::linux_waitv::collect(
+        args[0],
+        count,
+        |addr, buf| crate::mm::copy_from_user(token, addr as *const u8, buf).ok_or(-14isize),
+        |addr, private| {
+            let (key, ptr) = word(addr, private)?;
+            // SAFETY: word validated alignment and read access. This hart cannot
+            // switch into userspace while installing the vector.
+            Ok((key, unsafe { ptr.read_volatile() }))
+        },
+    );
+    match keys {
+        Ok(keys) => park(TaskStatus::WaitingForVector(keys), deadline, false),
+        Err(e) => e,
+    }
+}
+
+fn park(wait: TaskStatus, deadline: manager::SleepDeadline, restart: bool) -> isize {
     if deadline.expired() {
         return -110;
     }
-    let interrupted = if arg4 == 0 { signals::ERESTARTSYS } else { -4 }; // EINTR
+    let interrupted = if restart { signals::ERESTARTSYS } else { -4 }; // EINTR
     if signals::current_has_deliverable() {
         return interrupted;
     }
     let task = take_current_task().expect("park futex waiter");
     let mut inner = task.inner_exclusive_access();
-    inner.futex_woken = false;
-    inner.task_status = TaskStatus::WaitingForFutex { key, mask };
+    inner.futex_woken = None;
+    inner.task_status = wait;
     let context: *mut TaskContext = &mut inner.task_cx;
     drop(inner);
     manager::park_until(deadline, task);
@@ -99,8 +143,8 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
     unsafe { schedule(context) };
     let task = current_task().expect("resumed futex waiter");
     let inner = task.inner_exclusive_access();
-    if inner.futex_woken {
-        0
+    if let Some(index) = inner.futex_woken {
+        isize::from(index)
     } else if signals::has_deliverable(&inner) {
         interrupted
     } else if deadline.expired() {

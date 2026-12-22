@@ -208,3 +208,9 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 2026-12-21 查阅 [Gensokyo 的 lmbench 优化记录](https://gitlab.eduxiji.net/T2026145329913079/gensokyo/-/blob/764aea4a3cdebbb3afbde1a8aa7b9b257d2cc10c/docs/stages/2026-12-16-phase30-lmbench-sprint-and-latfs-quota.md#L12-26)。参考了在目录查找时保存删除位置、检查配额对吞吐测量影响的思路。在本仓库的 RAM 目录冲突链上独立实现位置检查、单次调用内的复用和回归测试，未引入对方源码、二进制或依赖。对照方法见[双架构复核记录](docs/a-lmbench-file-lifecycle.md)。
 
 2026-12-22 复核 #134 时查阅 [IOzone 手册第 9 页](https://www.iozone.org/docs/IOzone_msword_98.pdf#page=9)、[LTP 20240524 的 mmap3](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/mem/mtest06/mmap3.c#L70-L185) 和 [LTP 测试框架](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c#L1569-L1590)，用于核对多进程停止计量、映射失败清理与定时退出条件。调度、共享映射与回归均在本仓库独立实现，未引入外部代码或依赖。
+
+## 双架构 futex_waitv
+
+2026-12-22 查阅 [Linux futex2 用户 ABI](https://docs.kernel.org/userspace-api/futex2.html) 核对 24 字节等待项、最多 128 项、FUTEX_32、私有标志、绝对时限和索引返回。两架构沿用本队的 futex 键、时钟与阻塞队列独立实现，未引入外部代码或依赖。单核下先复制描述符并校验所有被等待的字，再一次性进入等待态。唤醒、超时或信号中断后整组退出等待，重排队保留原下标。
+
+本地 `make test-platform-waits` 的双架构来宾探针验证错误参数、已过期和实际到期的超时、共享页上的第二个等待字被重排后唤醒并返回下标 1、其余等待项无残留。原盘 LTP 另行核对。RV 的兼容版本仍为 4.15.0-nailong，LTP 20240524 在执行 waitv 用例之前检查 5.16 最低版本，故 RV 的该组三项仍为 TCONF。没有修改 uname 或测试程序。

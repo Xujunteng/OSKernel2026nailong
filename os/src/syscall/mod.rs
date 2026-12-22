@@ -72,6 +72,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             task.getpid() as isize
         }
         98 => crate::task::disk_suite::futex::syscall(args),
+        449 => crate::task::disk_suite::futex::waitv(args),
         99 => crate::task::disk_suite::robust::set(args[0], args[1]),
         100 => crate::task::disk_suite::robust::get(args[0] as i32, args[1], args[2]),
         SYSCALL_YIELD => sys_yield(),

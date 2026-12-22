@@ -293,7 +293,58 @@ static void fragmented_file(void) {
     SAY(ARCH " fragmented file passed\n");
 }
 
+// Check a real wake through the second word, including atomic failure before sleeping.
+static void vector_wait(void) {
+    struct entry { unsigned long value, addr; unsigned flags, reserved; };
+    i64 base = SYS(222,0,4096,3,0x21,-1,0);
+    CHECK(base > 0);
+    volatile unsigned *w = (void *)base;
+    struct entry set[2] = {{0,base,2,0},{0,base+4,2,0}};
+    Time past = {0,1};
+    CHECK(SYS(449,set,0,0,0,0,0) == -22);
+    CHECK(SYS(449,set,129,0,0,0,0) == -22);
+    CHECK(SYS(449,set,2,1,0,0,0) == -22);
+    CHECK(SYS(449,set,2,0,&past,7,0) == -22);
+    CHECK(SYS(449,-1,2,0,&past,1,0) == -14);
+    set[1].reserved=1;
+    CHECK(SYS(449,set,2,0,&past,1,0) == -22);
+    set[1].reserved=0;
+    set[1].value=1;
+    CHECK(SYS(449,set,2,0,&past,1,0) == -11);
+    CHECK(SYS(98,w,1,1,0,0,0)==0);
+    set[1].value=0;
+    CHECK(SYS(449,set,2,0,&past,1,0)==-110);
+    CHECK(SYS(449,set,2,0,&past,0,0)==-110);
+    // A real deadline must expire, releasing every registration.
+    Time until=split(now(1)+2000000);
+    CHECK(SYS(449,set,2,0,&until,1,0)==-110);
+    CHECK(SYS(98,w+1,1,1,0,0,0)==0);
+    i64 child=SYS(220,17,0,0,0,0,0);
+    CHECK(child>=0);
+    if (!child) {
+        Time end=split(now(1)+1000000000);
+        w[2]=1;
+        CHECK(SYS(449,set,2,0,&end,1,0)==1);
+        quit(0);
+    }
+    while (!w[2]) SYS(124,0,0,0,0,0,0);
+    i64 end=now(1)+1000000000;
+    for (;;) {
+        i64 n=SYS(98,w+1,3,0,1,w+3,0);
+        if (n==1) break;
+        CHECK(n==0 && now(1)<end);
+        SYS(124,0,0,0,0,0,0);
+    }
+    CHECK(SYS(98,w+1,1,1,0,0,0)==0);
+    CHECK(SYS(98,w+3,1,1,0,0,0)==1);
+    CHECK(SYS(98,w,1,1,0,0,0)==0);
+    reap(child);
+    CHECK(SYS(215,base,4096,0,0,0,0)==0);
+    SAY(ARCH " vector futex passed\n");
+}
+
 void _start(void) {
+    vector_wait();
     reader_turns();
 #ifndef __riscv
     fd_wait_returns();

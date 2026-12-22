@@ -71,7 +71,7 @@ pub struct TaskControlBlockInner {
     #[cfg(feature = "disk-suite")]
     pub(crate) robust_head: usize,
     #[cfg(feature = "disk-suite")]
-    pub(crate) futex_woken: bool,
+    pub(crate) futex_woken: Option<u8>,
     /// Keep the identity selected by a sleeping wait4 alive even if its last member leaves.
     #[cfg(feature = "disk-suite")]
     pub(crate) wait_group: Option<Arc<PidHandle>>,
@@ -207,7 +207,7 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     robust_head: 0,
                     #[cfg(feature = "disk-suite")]
-                    futex_woken: false,
+                    futex_woken: None,
                     #[cfg(feature = "disk-suite")]
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
@@ -358,7 +358,7 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     robust_head: 0,
                     #[cfg(feature = "disk-suite")]
-                    futex_woken: false,
+                    futex_woken: None,
                     #[cfg(feature = "disk-suite")]
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
@@ -393,6 +393,8 @@ pub enum TaskStatus {
     WaitingForVfork(usize),
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
+    #[cfg(feature = "disk-suite")]
+    WaitingForVector(alloc::vec::Vec<crate::mm::FutexKey>),
     #[cfg(feature = "disk-suite")]
     WaitingForFutex {
         key: crate::mm::FutexKey,
