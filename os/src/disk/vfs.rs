@@ -108,6 +108,11 @@ pub(crate) struct FastRamFd {
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
 impl FastRamFd {
+    #[inline]
+    pub(crate) fn matches(&self, fd: usize) -> bool {
+        self.fd == fd && fd != usize::MAX
+    }
+
     pub(crate) const EMPTY: Self = Self {
         fd: usize::MAX,
         slot: 0,
@@ -5755,7 +5760,7 @@ impl FileState {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[inline]
     fn ensure_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
-        if cache.fd == fd && fd != usize::MAX {
+        if cache.matches(fd) {
             return Ok(true);
         }
         self.populate_fast_ram_fd(cache, fd)
@@ -5998,7 +6003,7 @@ impl FileState {
         cache: &mut FastRamFd,
         fd: usize,
     ) -> Result<Option<usize>> {
-        if cache.fd == fd && fd != usize::MAX {
+        if cache.matches(fd) {
             return Ok(Some(0));
         }
         self.try_ram_sync(fd)
