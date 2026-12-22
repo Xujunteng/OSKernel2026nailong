@@ -227,6 +227,15 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
     let cx = inner.get_trap_cx();
     cx.remaining = 0;
     cx.system_ticks = 0;
+    // brk, munmap and mmap entered on the kernel root and cannot start
+    // an inline window. Return through the two-root trampoline instead
+    // of immediately copying 4 KiB for an unarmed window. A resolved
+    // store still needs the resident retry path, regardless of a7.
+    if !retry_store && matches!(cx.x[17], 214 | 215 | 222) {
+        cx.inline_sp = 0;
+        resident::leave();
+        return user;
+    }
     let query = cx.x[17];
     let transfer = !retry_store && matches!(query, 206 | 207);
     let socket = transfer
