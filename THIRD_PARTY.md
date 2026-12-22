@@ -206,6 +206,8 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 
 ## cyclictest 和 lmbench 的设计参考
 
+2026-12-22，B 在团队既有的 RV 双根页表、LA 备用页表和匿名管道路径上，增加未变映射的切换复用和[独立回归](scripts/test-b-pipe-switch.sh)。保留原调度、权限检查和地址翻译失效处理。团队按 GPL-3.0-only 编写，使用 Codex 辅助，未引入外部代码、二进制或依赖。
+
 2026-12-19 查阅下列公开实现和上游行为。团队在现有 ch5、LA 单核内核及共享 VFS 上独立设计并编写实现与测试，未引入这些仓库的源码、二进制或新的依赖。
 
 - [SapientOS 的唤醒路径](https://gitlab.eduxiji.net/T2026104869913133/oskernel2026-t2026104869913133/-/commit/8faeefba)和[别急我在自旋的空闲等待](https://gitlab.eduxiji.net/T2026106999912729/oskernel2026-spin/-/commit/3897aaf4)提供了检查最早截止时间和空闲调度的思路。团队在两端按实际运行时间扣减 FIFO 预算。

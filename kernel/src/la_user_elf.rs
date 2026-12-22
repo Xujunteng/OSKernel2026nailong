@@ -85,6 +85,20 @@ impl ImageMapping {
         executable_ranges: 0,
     };
 
+    // CURRENT_MAPPING is only a software view of the installed image.
+    // Ranges outside count are private, never queried or copied to users.
+    #[cfg(any(feature = "la-suite", test))]
+    pub(crate) fn restore_from(&mut self, image: &Self) {
+        self.ranges[..image.count].copy_from_slice(image.segments());
+        self.count = image.count;
+        self.used = image.used;
+        self.stack_bytes = image.stack_bytes;
+        #[cfg(feature = "la-suite")]
+        {
+            self.executable_ranges = image.executable_ranges;
+        }
+    }
+
     pub fn segments(&self) -> &[LoadRange] {
         &self.ranges[..self.count]
     }
@@ -430,6 +444,48 @@ fn install_segment(page: &mut [core::mem::MaybeUninit<u8>], prefix: usize, file:
 mod tests {
     use super::*;
     use linux_elf::{ElfAbi, tests::pie_fixture_for};
+
+    #[test]
+    fn restoring_a_shorter_image_hides_old_segments_and_stack_pages() {
+        let mut active = ImageMapping::EMPTY;
+        let mut image = ImageMapping::EMPTY;
+        for i in 0..2 {
+            image.ranges[i] = LoadRange {
+                start: PAGE * (i + 1),
+                end: PAGE * (i + 2),
+                offset: PAGE * i,
+                flags: 4,
+                #[cfg(feature = "la-suite")]
+                file_offset: 0,
+                #[cfg(feature = "la-suite")]
+                file_end: 0,
+            };
+        }
+        image.count = 2;
+        image.used = 2 * PAGE;
+        image.stack_bytes = 2 * PAGE;
+        active.restore_from(&image);
+        assert_eq!(active.private_offset(PAGE * 2 + 7), Some(PAGE + 7));
+        assert_eq!(
+            active.private_offset(STACK_BASE + PAGE),
+            Some(IMAGE_BYTES + PAGE)
+        );
+        image.count = 1;
+        image.used = PAGE;
+        image.stack_bytes = PAGE;
+        image.ranges[0].flags = 5;
+        active.restore_from(&image);
+        assert_eq!(active.used_bytes(), PAGE);
+        assert_eq!(active.segments().len(), 1);
+        assert_eq!(active.segments()[0].flags, 5);
+        assert_eq!(active.private_offset(PAGE + 11), Some(11));
+        assert_eq!(active.private_offset(2 * PAGE), None);
+        assert_eq!(active.private_offset(STACK_BASE + PAGE), None);
+        active.restore_from(&ImageMapping::EMPTY);
+        assert!(active.segments().is_empty());
+        assert_eq!(active.private_offset(PAGE), None);
+        assert_eq!(active.used_bytes(), 0);
+    }
 
     #[test]
     fn every_segment_replaces_old_data_without_touching_neighbours() {

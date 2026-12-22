@@ -1644,7 +1644,7 @@ impl FileState {
         if !matches!(syscall, 63..=66 | 206 | 207 | 211 | 212) {
             return None;
         }
-        let (_, file) = self.open_file(fd).ok()?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let interest = match (syscall, file.object) {
             (63 | 65, Object::PipeRead(_)) | (63 | 65 | 207 | 212, Object::UnixStream(_)) => POLLIN,
             // Streams can send a prefix. Atomic pipe writes need a specific
