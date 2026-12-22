@@ -12,6 +12,7 @@ pub(crate) struct PathWindow {
     prefix: [u8; 128],
     len: usize,
     dir: Option<Located>,
+    writable: bool,
 }
 
 impl PathWindow {
@@ -20,24 +21,49 @@ impl PathWindow {
             prefix: [0; 128],
             len: 0,
             dir: None,
+            writable: false,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.dir = None;
+        self.writable = false;
     }
 
+    /// Snapshot the pathname before touching file state. A user buffer can
+    /// itself be file-backed, so do not keep any borrow of it past this call.
+    #[inline]
+    pub(crate) fn snapshot<'a>(dst: &'a mut [u8; 128], src: &[u8]) -> Option<&'a str> {
+        let mut high = 0;
+        for (i, (&byte, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
+            if byte == 0 {
+                let path = &dst[..i];
+                return if high < 128 {
+                    // SAFETY: the OR of every byte copied has no high bit.
+                    Some(unsafe { core::str::from_utf8_unchecked(path) })
+                } else {
+                    core::str::from_utf8(path).ok()
+                };
+            }
+            high |= byte;
+            *out = byte;
+        }
+        None
+    }
+
+    #[inline(always)]
     fn parent<'a>(
         &mut self,
         files: &FileState,
         fd: usize,
         path: &'a str,
-    ) -> Option<(Located, &'a [u8])> {
+        write: bool,
+    ) -> Option<(&Located, &'a [u8])> {
         let bytes = path.as_bytes();
         if !bytes.starts_with(b"/") && fd as isize != AT_FDCWD {
             return None;
         }
-        if let Some(dir) = self.dir
+        let name = if let Some(dir) = &self.dir
             && bytes.starts_with(&self.prefix[..self.len])
             && !bytes[self.len..].contains(&b'/')
         {
@@ -48,17 +74,27 @@ impl PathWindow {
             {
                 return None;
             }
-            return Some((dir, name));
-        }
-        let (dir, name) = files.resident_parent(fd, path)?;
-        self.clear();
-        // The key includes the last slash. A relative leaf without a slash
-        // can only hit another relative leaf in this same cwd.
-        let n = bytes.len() - name.len();
-        if n <= self.prefix.len() {
-            self.prefix[..n].copy_from_slice(&bytes[..n]);
+            name
+        } else {
+            let (dir, name) = files.resident_parent(fd, path)?;
+            // Include the final slash. The empty prefix matches only a
+            // relative leaf in the same cwd.
+            let n = bytes.len() - name.len();
+            self.prefix.get_mut(..n)?.copy_from_slice(&bytes[..n]);
             self.len = n;
+            self.clear();
             self.dir = Some(dir);
+            name
+        };
+        let dir = self.dir.as_ref()?;
+        // Within this batch only regular leaves may change. A chmod, mount,
+        // cwd, credentials or inode-flag change always ends the window. Never
+        // reuse a read lookup as permission to mutate a directory.
+        if write && !self.writable {
+            files.check_mount_write(dir.mount).ok()?;
+            files.check_writable_parent(dir.inode, true).ok()?;
+            files.require(dir.meta, Access::Filesystem, 3).ok()?;
+            self.writable = true;
         }
         Some((dir, name))
     }
@@ -157,6 +193,82 @@ impl FileState {
         None
     }
 
+    /// Only plain RAM files can be answered without following links, touching
+    /// a device or consulting a special filesystem. Search the parent, but
+    /// stat does not require permission to read the contents of the leaf.
+    fn resident_named_metadata(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+    ) -> Option<Located> {
+        const SIMPLE: usize = 0x100 | 0x800 | 0x1000; // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH
+        if flags & !SIMPLE != 0 || !self.quiet_files() {
+            return None;
+        }
+        let (dir, name) = window.parent(self, fd, path, false)?;
+        self.search(dir.meta, Access::Filesystem).ok()?;
+        if self.is_cgroup(dir.inode) {
+            return None;
+        }
+        let ram = self.ram.borrow();
+        let inode = ram.child(dir.inode, name)?;
+        let meta = ram.metadata(inode).ok()?;
+        if !meta.is_file() || self.is_cgroup(inode) {
+            return None;
+        }
+        Some(Located {
+            meta,
+            mount: dir.mount,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_stat_at(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+    ) -> Option<[u8; 128]> {
+        if path.is_empty() {
+            return if flags == 0x1000 {
+                self.resident_stat(fd)
+            } else {
+                None
+            };
+        }
+        let node = self.resident_named_metadata(window, fd, path, flags)?;
+        Some(encode_stat(node.meta, self.stat_device(node.inode)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_statx_at(
+        &self,
+        window: &mut PathWindow,
+        fd: usize,
+        path: &str,
+        flags: usize,
+        mask: usize,
+    ) -> Option<[u8; 256]> {
+        if path.is_empty() {
+            return self.resident_statx(fd, flags, mask);
+        }
+        if mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        Some(self.statx_record(self.resident_named_metadata(window, fd, path, flags)?))
+    }
+
+    // Both paths have resolved the mount and a regular RAM file. quiet_files
+    // excludes all observers. Set just the live part of the name in place.
+    fn install_regular(&mut self, fd: usize, dir: &Located, name: &[u8], inode: u32, flags: usize) {
+        let slot = self.install_at(fd, Object::Node(inode), flags, dir.mount);
+        self.files[slot].as_mut().unwrap().regular_seek = true;
+        self.open_names[slot].set_parts(dir.inode, name);
+    }
+
     pub(crate) fn resident_path<U: User>(
         &mut self,
         window: &mut PathWindow,
@@ -176,7 +288,7 @@ impl FileState {
         if !self.quiet_files() {
             return None;
         }
-        let (dir, name) = window.parent(self, dirfd, path)?;
+        let (dir, name) = window.parent(self, dirfd, path, !read_only)?;
         if read_only {
             // The window requires a RAM parent, no synthetic leaf, mounts,
             // leases or observers. Recheck search and read permissions on
@@ -198,61 +310,33 @@ impl FileState {
                 return None;
             }
             self.require(meta, Access::Filesystem, 4).ok()?;
-            self.install_open_node(
-                fd,
-                Located {
-                    meta,
-                    mount: dir.mount,
-                },
-                flags,
-                false,
-                false,
-                OpenName::from_parts(dir.inode, name),
-            );
+            self.install_regular(fd, dir, name, meta.inode, flags);
             return Some(fd);
         }
-        self.check_mount_write(dir.mount).ok()?;
-        self.check_writable_parent(dir.inode, true).ok()?;
-        self.require(dir.meta, Access::Filesystem, 3).ok()?;
-        let entry = self.ram.borrow().entry(dir.inode, name);
+        let key = ram::ChildName::new(dir.inode, name);
+        let hit = self.ram.borrow().find(key);
         if op == 56 {
-            if entry.is_some() {
+            if hit.is_some() {
                 return None; // truncation, symlinks, exclusive opens, etc.
             }
             let fd = self.next_open_fd::<U>().ok()?;
             let inode = self
-                .create_ram(dir.meta, name, mode as u16, Some(now))
+                .create_ram(dir.meta, key, mode as u16, Some(now))
                 .ok()?;
-            // create_ram always installs a regular file. No filesystem
-            // notification can be active in this private-table path.
-            let slot = self.install(
-                fd,
-                Object::Node(inode),
-                flags & !(O_CREAT | O_EXCL | O_TRUNC),
-            );
-            let file = self.files[slot].as_mut().unwrap();
-            file.regular_seek = true;
-            file.mount = dir.mount;
-            self.open_names[slot].set_parts(dir.inode, name);
+            self.install_regular(fd, dir, name, inode, flags & !(O_CREAT | O_EXCL | O_TRUNC));
             return Some(fd);
         }
-        let entry = entry?;
-        let meta = {
+        let hit = hit?;
+        let (inode, uid) = {
             let ram = self.ram.borrow();
-            let ino = ram.entry_inode(entry)?;
-            let meta = ram.metadata(ino).ok()?;
-            if !meta.is_file()
-                || ram.is_immutable(ino)
-                || ram.is_append(ino)
-                || ram.is_append(dir.inode)
-            {
+            if ram.is_append(dir.inode) {
                 return None;
             }
-            meta
+            ram.removable_regular(hit.entry)?
         };
-        self.check_sticky(dir.meta, meta).ok()?;
-        self.check_unmounted(meta.inode).ok()?;
-        self.detach_ram(dir.inode, name, meta, entry, Some(now))
+        self.check_sticky_owner(&dir.meta, uid).ok()?;
+        self.check_unmounted(inode).ok()?;
+        self.detach_ram(dir.inode, name, inode, false, hit, Some(now))
             .ok()
     }
 }
@@ -266,4 +350,25 @@ fn shorter_open_name_keeps_the_same_identity_as_a_fresh_lookup() {
     assert!(name != OpenName::from_parts(6, b"x"));
     assert!(name != OpenName::from_parts(5, b"xb"));
     assert!(name != OpenName::from_parts(5, b"y"));
+}
+
+#[test]
+fn short_names_stop_at_the_first_nul_and_never_cross_the_checked_slice() {
+    let mut copy = [0u8; 128];
+    let mut source = *b"/tmp/old\0abc";
+    let saved = PathWindow::snapshot(&mut copy, &source).unwrap();
+    source[5] = b'x';
+    assert_eq!(saved, "/tmp/old");
+    assert_eq!(PathWindow::snapshot(&mut copy, &source[..8]), None);
+    assert_eq!(PathWindow::snapshot(&mut copy, b"\0\xff"), Some(""));
+    assert_eq!(PathWindow::snapshot(&mut copy, b"\xff\0"), None);
+    assert_eq!(
+        PathWindow::snapshot(&mut copy, "目录\0".as_bytes()),
+        Some("目录")
+    );
+    let mut full = [b'a'; 129];
+    full[128] = 0;
+    assert_eq!(PathWindow::snapshot(&mut copy, &full), None);
+    full[127] = 0;
+    assert_eq!(PathWindow::snapshot(&mut copy, &full).unwrap().len(), 127);
 }

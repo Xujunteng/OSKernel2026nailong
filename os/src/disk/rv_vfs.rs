@@ -502,22 +502,28 @@ pub(crate) fn resident_fs(op: usize, args: [usize; 6]) -> Option<usize> {
     if op == 57 {
         return FILES.exclusive_access().resident_close(args[0]);
     }
-    let token = batch.token;
-    let ptr = args[1];
-    let mut bytes = [0u8; 128];
-    let n = bytes
-        .len()
-        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
-    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
-    // SAFETY: one checked user page, no switch. Take a snapshot before
-    // borrowing the VFS; the source can itself be file-backed.
-    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
-    let end = bytes[..n].iter().position(|&b| b == 0)?;
-    let path = core::str::from_utf8(&bytes[..end]).ok()?;
+    let mut bytes = [0; 128];
+    let path = resident_name(batch, args[1], &mut bytes)?;
     let now = sample_vfs_time(false)?;
     FILES
         .exclusive_access()
         .resident_path::<UserMemory>(&mut batch.paths, op, args, path, now)
+}
+
+#[inline]
+fn resident_name<'a>(
+    batch: &mut ResidentBatch,
+    ptr: usize,
+    bytes: &'a mut [u8; 128],
+) -> Option<&'a str> {
+    let n = bytes
+        .len()
+        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
+    let (src, _) = resident_tlb_slice(batch, ptr, n, UserAccess::Read)?;
+    // SAFETY: one checked user page, no switch. Take a snapshot before
+    // borrowing the VFS; the source can itself be file-backed.
+    let src = unsafe { core::slice::from_raw_parts(src, n) };
+    super::vfs::PathWindow::snapshot(bytes, src)
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
@@ -1711,18 +1717,23 @@ pub(crate) fn resident_ram_iov(
 }
 
 #[inline(never)]
-pub(crate) fn resident_stat(fd: usize, path: Option<usize>, out: usize) -> Option<(usize, bool)> {
+pub(crate) fn resident_stat(
+    fd: usize,
+    path: Option<(usize, usize)>,
+    out: usize,
+) -> Option<(usize, bool)> {
     // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
     let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
-    if let Some(addr) = path {
-        let (p, _) = resident_tlb_slice(batch, addr, 1, UserAccess::Read)?;
-        // SAFETY: validated 1-byte readable user slice.
-        if unsafe { p.read() } != 0 {
-            return None;
-        }
-    }
     let (dst, is_exec) = resident_tlb_slice(batch, out, 128, UserAccess::Write)?;
-    let bytes = FILES.exclusive_access().resident_stat(fd)?;
+    let bytes = if let Some((addr, flags)) = path {
+        let mut buf = [0; 128];
+        let name = resident_name(batch, addr, &mut buf)?;
+        FILES
+            .exclusive_access()
+            .resident_stat_at(&mut batch.paths, fd, name, flags)?
+    } else {
+        FILES.exclusive_access().resident_stat(fd)?
+    };
     // SAFETY: validated 128-byte writable user slice.
     unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 128) };
     Some((0, is_exec))
@@ -1738,13 +1749,13 @@ pub(crate) fn resident_statx(
 ) -> Option<(usize, bool)> {
     // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
     let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
-    let (p, _) = resident_tlb_slice(batch, path, 1, UserAccess::Read)?;
-    // SAFETY: validated 1-byte readable user slice.
-    if unsafe { p.read() } != 0 {
-        return None;
-    }
+    let mut buf = [0; 128];
+    let name = resident_name(batch, path, &mut buf)?;
     let (dst, is_exec) = resident_tlb_slice(batch, out, 256, UserAccess::Write)?;
-    let bytes = FILES.exclusive_access().resident_statx(fd, flags, mask)?;
+    let bytes =
+        FILES
+            .exclusive_access()
+            .resident_statx_at(&mut batch.paths, fd, name, flags, mask)?;
     // SAFETY: validated 256-byte writable user slice.
     unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 256) };
     Some((0, is_exec))

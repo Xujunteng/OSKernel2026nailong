@@ -302,6 +302,54 @@ unsafe fn inline_iov(
     }
 }
 
+#[inline]
+fn resident_name<'a>(ptr: usize, tlb: &mut InlineTlb, bytes: &'a mut [u8; 128]) -> Option<&'a str> {
+    let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
+    let src = resident_cached(ptr, n, false, tlb)?;
+    // SAFETY: PLV3 is stopped. Snapshot one checked readable page fragment
+    // before any output, including a stat buffer aliased with the name.
+    crate::vfs::PathWindow::snapshot(bytes, unsafe { core::slice::from_raw_parts(src, n) })
+}
+
+// Keep pathname snapshots and stat buffers off the ordinary I/O stack.
+#[inline(never)]
+fn inline_stat(
+    files: &crate::vfs::FileState,
+    paths: &mut crate::vfs::PathWindow,
+    inline_tlb: &mut InlineTlb,
+    ctx: &Context,
+) -> Option<usize> {
+    match ctx.regs[11] {
+        291 => {
+            let mut buf = [0; 128];
+            let name = resident_name(ctx.regs[5], inline_tlb, &mut buf)?;
+            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
+            let bytes =
+                files.resident_statx_at(paths, ctx.regs[4], name, ctx.regs[6], ctx.regs[7])?;
+            // SAFETY: validated 256-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
+            Some(0)
+        }
+        79 => {
+            let mut buf = [0; 128];
+            let name = resident_name(ctx.regs[5], inline_tlb, &mut buf)?;
+            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat_at(paths, ctx.regs[4], name, ctx.regs[7])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        80 => {
+            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -349,35 +397,6 @@ unsafe fn inline_other(
                     Ok(())
                 },
             ) as usize)
-        }
-        291 => {
-            // SAFETY: validated 1-byte readable resident slice.
-            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
-                return None;
-            }
-            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
-            let bytes = files.resident_statx(ctx.regs[4], ctx.regs[6], ctx.regs[7])?;
-            // SAFETY: validated 256-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
-            Some(0)
-        }
-        79 if ctx.regs[7] == 0x1000 => {
-            // SAFETY: validated 1-byte readable resident slice.
-            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
-                return None;
-            }
-            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
-            let bytes = files.resident_stat(ctx.regs[4])?;
-            // SAFETY: validated 128-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
-            Some(0)
-        }
-        80 => {
-            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
-            let bytes = files.resident_stat(ctx.regs[4])?;
-            // SAFETY: validated 128-byte writable resident slice.
-            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
-            Some(0)
         }
         82 | 83 => match files.fast_ram_sync(fast_fd, ctx.regs[4]) {
             Ok(Some(v)) => Some(v),
@@ -2163,9 +2182,24 @@ pub(super) fn run(
         }
         let selection = tasks.next_ready(now);
         let peer = selection.filter(|next| next.slot != tasks.active);
-        let slice_end = tasks
-            .scheduled_at
-            .saturating_add((hz / 100 / tasks.family_divisor).max(4));
+        // Short CPU bursts in one process can finish before a sibling in
+        // another address space runs at all. Bound contested ordinary
+        // turns from the original dispatch, including inline syscalls.
+        // Only do this while the address spaces fit the parked roots.
+        // A larger working set pays a page-table rebuild per eviction
+        // and already shares turns between competing process families.
+        let mut slice = hz / 100 / tasks.family_divisor;
+        if tasks.process_end <= STANDBY + 1
+            && tasks.turns.queue == DispatchQueue::GlobalOrdinary
+            && let Some(next) = peer
+            && next.queue == DispatchQueue::GlobalOrdinary
+            && tasks.slots[next.slot].vm != tasks.slots[tasks.active].vm
+            && tasks.slots[next.slot].id.parent_pid == tasks.slots[tasks.active].id.parent_pid
+        {
+            // Leave room for the cost of switching parked roots (1.6 ms).
+            slice = slice.min(hz / 625);
+        }
+        let slice_end = tasks.scheduled_at.saturating_add(slice.max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
             && (next.preempt || (dispatched && preempt))
@@ -2191,7 +2225,7 @@ pub(super) fn run(
         }
         if peer.is_some() {
             // Frequent syscalls do not grant a fresh quantum. A runnable peer
-            // must receive CPU even if user code never stays in PLV3 for 10 ms.
+            // must receive CPU even if user code repeatedly leaves PLV3.
             // Switching address spaces can itself consume the poll refresh
             // interval. Allow one bounded dispatch attempt before rotating so
             // the task that can make the polled fd ready gets CPU time.
@@ -2371,15 +2405,8 @@ pub(super) fn run(
                             .resident_call(space, tgid, &tasks.actions[task.group]),
                             op @ (35 | 56) => {
                                 let args = ctx.regs[4..10].try_into().ok()?;
-                                let ptr = ctx.regs[5];
-                                let mut bytes = [0u8; 128];
-                                let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
-                                // A live, readable single page. Resolve the full
-                                // pathname normally on a cross-page component.
-                                resident_any(ptr, n, false)?
-                                    .copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
-                                let end = bytes[..n].iter().position(|&b| b == 0)?;
-                                let path = core::str::from_utf8(&bytes[..end]).ok()?;
+                                let mut bytes = [0; 128];
+                                let path = resident_name(ctx.regs[5], &mut inline_tlb, &mut bytes)?;
                                 fs.descriptors.resident_path::<UserMemory>(
                                     &mut paths,
                                     op,
@@ -2497,6 +2524,9 @@ pub(super) fn run(
                                 call,
                                 limits.fsize.soft,
                             ),
+                            79 | 80 | 291 => {
+                                inline_stat(fs.descriptors, &mut paths, &mut inline_tlb, ctx)
+                            }
                             _ => inline_other(
                                 fs.descriptors,
                                 &mut fast_fd,

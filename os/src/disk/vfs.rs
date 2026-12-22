@@ -2136,6 +2136,11 @@ impl FileState {
     }
 
     fn install(&mut self, fd: usize, object: Object, flags: usize) -> usize {
+        let mount = object.inode().map_or(0, |i| self.mount_id(i));
+        self.install_at(fd, object, flags, mount)
+    }
+
+    fn install_at(&mut self, fd: usize, object: Object, flags: usize, mount: u32) -> usize {
         let rel = self.files[self.first_free_file..]
             .iter()
             .position(Option::is_none)
@@ -2144,7 +2149,7 @@ impl FileState {
         self.first_free_file = slot + 1;
         self.open_end = self.open_end.max(slot + 1);
         self.files[slot] = Some(OpenFile {
-            mount: object.inode().map_or(0, |i| self.mount_id(i)),
+            mount,
             object,
             device: None,
             flags: flags & !O_CLOEXEC,
@@ -3798,6 +3803,7 @@ impl FileState {
         Ok(())
     }
 
+    #[inline(always)]
     fn statx_record(&self, meta: Located) -> [u8; 256] {
         let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
         const MOUNT_ROOT: u64 = 0x2000;
@@ -3815,6 +3821,7 @@ impl FileState {
 
     // Only RAM inodes are guaranteed not to require device access. Re-read
     // the live inode, mount and flags for every query, including after unlink.
+    #[inline(always)]
     fn resident_metadata(&self, fd: usize) -> Option<Located> {
         let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Node(inode) = file.object else {
@@ -3829,11 +3836,13 @@ impl FileState {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn resident_stat(&self, fd: usize) -> Option<[u8; 128]> {
         let node = self.resident_metadata(fd)?;
         Some(encode_stat(node.meta, self.stat_device(node.inode)))
     }
 
+    #[inline(always)]
     pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
         const EMPTY_PATH: usize = 0x1000;
         const NO_AUTOMOUNT: usize = 0x800;
@@ -3868,7 +3877,7 @@ impl FileState {
     }
 
     fn collect_dentry(&mut self, entry: Option<ram::Entry>, inode: u32) {
-        if let Some(entry) = entry.filter(|entry| !self.proc.keeps_dentry(*entry)) {
+        if let Some(entry) = entry.filter(|e| e.is_alias() && !self.proc.keeps_dentry(*e)) {
             let parent = self.ram.borrow_mut().collect_alias(entry);
             if let Some(parent) = parent {
                 self.collect(parent);
@@ -4179,9 +4188,13 @@ impl FileState {
     }
 
     fn check_sticky(&self, parent: Metadata, victim: Metadata) -> Result<()> {
+        self.check_sticky_owner(&parent, victim.uid)
+    }
+
+    fn check_sticky_owner(&self, parent: &Metadata, uid: u32) -> Result<()> {
         if parent.mode & 0o1000 != 0
             && self.credentials.uid.fs != parent.uid
-            && !self.owns_or_capable(victim.uid)
+            && !self.owns_or_capable(uid)
         {
             return Err(-1);
         }
@@ -4319,33 +4332,39 @@ impl FileState {
         if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
         }
-        let entry = self.ram_entry(parent, name)?;
-        self.detach_ram(parent, name, meta, entry, U::realtime())
+        let now = U::realtime();
+        let found = self
+            .ram
+            .borrow()
+            .find(ram::ChildName::new(parent, name))
+            .ok_or(ENOENT)?;
+        self.detach_ram(parent, name, meta.inode, meta.is_directory(), found, now)
     }
 
     fn detach_ram(
         &mut self,
         parent: u32,
         name: &[u8],
-        meta: Metadata,
-        entry: ram::Entry,
+        inode: u32,
+        directory: bool,
+        found: ram::Found,
         now: Option<(i64, u32)>,
     ) -> Result<usize> {
-        let directory = meta.is_directory();
+        let entry = found.entry;
         {
             let mut ram = self.ram.borrow_mut();
-            ram.detach(entry)?;
+            ram.detach_found(found)?;
             ram.touch_times(parent, true, true, now);
         }
         if !self.inotifies.has_watches()
             && !self.fanotifies.has_marks()
             && !self.dnotifies.has_watches()
         {
-            self.collect_dentry(Some(entry), meta.inode);
+            self.collect_dentry(Some(entry), inode);
             return Ok(0);
         }
         self.notify_node_event(
-            meta.inode,
+            inode,
             parent,
             Some(name),
             inotify::IN_DELETE,
@@ -4355,17 +4374,13 @@ impl FileState {
         );
         if !directory {
             // A link-count change addresses the inode watch, without a name.
-            self.notify_node_event(meta.inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
+            self.notify_node_event(inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
         }
-        let remaining_links = self
-            .ram
-            .borrow()
-            .metadata(meta.inode)
-            .map_or(0, |m| m.links);
+        let remaining_links = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
         if remaining_links == 0 {
-            self.notify_delete_self(meta.inode, directory);
+            self.notify_delete_self(inode, directory);
         }
-        self.collect_dentry(Some(entry), meta.inode);
+        self.collect_dentry(Some(entry), inode);
         Ok(0)
     }
 
@@ -4936,7 +4951,7 @@ impl FileState {
                     self.assign_owner(inode, gid);
                     inode
                 } else {
-                    self.create_ram(dir, name, mode, U::realtime())?
+                    self.create_ram(dir, ram::ChildName::new(parent, name), mode, U::realtime())?
                 };
                 resolved_name = OpenName::from_parts(parent, name);
                 (
@@ -5143,12 +5158,12 @@ impl FileState {
     fn create_ram(
         &self,
         dir: Metadata,
-        name: &[u8],
+        name: ram::ChildName<'_>,
         mode: u16,
         now: Option<(i64, u32)>,
     ) -> Result<u32> {
         let (mode, gid) = self.creation(dir, 0o100000 | mode & 0o7777);
-        let inode = self.ram.borrow_mut().add(dir.inode, name, mode, now)?;
+        let inode = self.ram.borrow_mut().add_named(name, mode, now)?;
         self.assign_owner(inode, gid);
         Ok(inode)
     }
@@ -5162,7 +5177,7 @@ impl FileState {
         created: bool,
         resolved_name: OpenName,
     ) {
-        let slot = self.install(fd, Object::Node(file.inode), status);
+        let slot = self.install_at(fd, Object::Node(file.inode), status, file.mount);
         if control && status & 3 != 0 {
             self.cgroups.open(
                 slot,
@@ -5171,7 +5186,6 @@ impl FileState {
             );
         }
         let open = self.files[slot].as_mut().unwrap();
-        open.mount = file.mount;
         open.regular_seek = file.is_file() && !procfs::is_proc(file.inode);
         self.open_names[slot] = resolved_name;
         if created {
@@ -7610,36 +7624,29 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     Ok(0)
 }
 
+#[inline(always)]
 fn encode_stat(meta: Metadata, device: blocks::DeviceNumber) -> [u8; 128] {
     let mut bytes = [0; 128];
-    let dev = device.encoded();
-    bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
+    bytes[0..8].copy_from_slice(&u64::from(device.encoded()).to_le_bytes());
+    bytes[8..16].copy_from_slice(&u64::from(meta.inode).to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::from(meta.mode).to_le_bytes());
+    bytes[20..24].copy_from_slice(&u32::from(meta.links).to_le_bytes());
+    bytes[24..28].copy_from_slice(&meta.uid.to_le_bytes());
+    bytes[28..32].copy_from_slice(&meta.gid.to_le_bytes());
     bytes[32..40].copy_from_slice(&u64::from(meta.rdev).to_le_bytes());
-    for (offset, value) in [
-        (8, meta.inode as u64),
-        (48, meta.size),
-        (64, meta.blocks),
-        (72, meta.atime.0 as u64),
-        (80, meta.atime.1 as u64),
-        (88, meta.mtime.0 as u64),
-        (96, meta.mtime.1 as u64),
-        (104, meta.ctime.0 as u64),
-        (112, meta.ctime.1 as u64),
-    ] {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    for (offset, value) in [
-        (16, u32::from(meta.mode)),
-        (20, u32::from(meta.links)),
-        (24, meta.uid),
-        (28, meta.gid),
-        (56, 4096u32),
-    ] {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    bytes[48..56].copy_from_slice(&meta.size.to_le_bytes());
+    bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    bytes[64..72].copy_from_slice(&meta.blocks.to_le_bytes());
+    bytes[72..80].copy_from_slice(&meta.atime.0.to_le_bytes());
+    bytes[80..88].copy_from_slice(&u64::from(meta.atime.1).to_le_bytes());
+    bytes[88..96].copy_from_slice(&meta.mtime.0.to_le_bytes());
+    bytes[96..104].copy_from_slice(&u64::from(meta.mtime.1).to_le_bytes());
+    bytes[104..112].copy_from_slice(&meta.ctime.0.to_le_bytes());
+    bytes[112..120].copy_from_slice(&u64::from(meta.ctime.1).to_le_bytes());
     bytes
 }
 
+#[inline(always)]
 fn encode_statx(
     meta: Located,
     device: blocks::DeviceNumber,
@@ -7655,29 +7662,23 @@ fn encode_statx(
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
-    for (offset, value) in [
-        (0, 0x17ffu32),
-        (4, 4096),
-        (16, u32::from(meta.links)),
-        (20, meta.uid),
-        (24, meta.gid),
-    ] {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    bytes[0..4].copy_from_slice(&0x17ffu32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
     bytes[8..16].copy_from_slice(&attributes.to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::from(meta.links).to_le_bytes());
+    bytes[20..24].copy_from_slice(&meta.uid.to_le_bytes());
+    bytes[24..28].copy_from_slice(&meta.gid.to_le_bytes());
     bytes[28..30].copy_from_slice(&meta.mode.to_le_bytes());
-    for (offset, value) in [
-        (32, u64::from(meta.inode)),
-        (40, meta.size),
-        (48, meta.blocks),
-        (56, attributes_mask),
-    ] {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    for (offset, (seconds, nanos)) in [(64, meta.atime), (96, meta.ctime), (112, meta.mtime)] {
-        bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
-        bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
-    }
+    bytes[32..40].copy_from_slice(&u64::from(meta.inode).to_le_bytes());
+    bytes[40..48].copy_from_slice(&meta.size.to_le_bytes());
+    bytes[48..56].copy_from_slice(&meta.blocks.to_le_bytes());
+    bytes[56..64].copy_from_slice(&attributes_mask.to_le_bytes());
+    bytes[64..72].copy_from_slice(&meta.atime.0.to_le_bytes());
+    bytes[72..76].copy_from_slice(&meta.atime.1.to_le_bytes());
+    bytes[96..104].copy_from_slice(&meta.ctime.0.to_le_bytes());
+    bytes[104..108].copy_from_slice(&meta.ctime.1.to_le_bytes());
+    bytes[112..120].copy_from_slice(&meta.mtime.0.to_le_bytes());
+    bytes[120..124].copy_from_slice(&meta.mtime.1.to_le_bytes());
     bytes
 }
 

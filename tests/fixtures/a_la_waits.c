@@ -211,10 +211,94 @@ static void fd_wait_returns(void) {
     SAY("LA fd wait returns passed\n");
 }
 #endif
+
+// Release normal readers together. A first finisher that only needs a
+// short CPU burst must not be the only reader to receive a turn.
+static void reader_turns(void) {
+    enum { N = 4, PAGE = 4096 };
+    struct race { int ready[N], go, done, read[N]; };
+    static const unsigned char data[1024] = { [0] = 'a', [1023] = 'z' };
+    i64 fd = SYS(56,-100,"/tmp/readers",0302,0600,0,0);
+    CHECK(fd >= 0);
+    CHECK(!SYS(35,-100,"/tmp/readers",0,0,0,0));
+    CHECK(SYS(64,fd,data,sizeof(data),0,0,0) == sizeof(data));
+    i64 addr = SYS(222,0,PAGE,3,0x21,-1,0);
+    CHECK(addr > 0);
+    volatile struct race *s = (void *)addr;
+    i64 children[N];
+    for (int i = 0; i < N; ++i) {
+        children[i] = SYS(220,17,0,0,0,0,0);
+        CHECK(children[i] >= 0);
+        if (children[i]) continue;
+        s->ready[i] = 1;
+        while (!s->go) SYS(124,0,0,0,0,0,0);
+        i64 start = now(2); // CLOCK_PROCESS_CPUTIME_ID excludes time waiting for a turn.
+        while (!s->done) {
+            unsigned char buf[sizeof(data)];
+            for (int j = 0; j < 8 && !s->done; ++j) {
+                CHECK(SYS(67,fd,buf,sizeof(buf),0,0,0) == sizeof(buf));
+                CHECK(buf[0] == 'a' && buf[1023] == 'z');
+                s->read[i] = 1;
+            }
+            if (now(2)-start >= 6000000) s->done = 1;
+        }
+        quit(0);
+    }
+    for (int i = 0; i < N; ++i)
+        while (!s->ready[i]) SYS(124,0,0,0,0,0,0);
+    s->go = 1;
+    for (int i = 0; i < N; ++i) reap(children[i]);
+    for (int i = 0; i < N; ++i) CHECK(s->read[i]);
+    CHECK(!SYS(57,fd,0,0,0,0,0));
+    CHECK(!SYS(215,addr,PAGE,0,0,0,0));
+    SAY(ARCH " normal reader turns passed\n");
+}
+
+// Two single-page holes cannot hold a two-page file mapping. The file
+// must stay shared across fork and close, and unmap must release it.
+static void fragmented_file(void) {
+#ifdef __riscv
+    enum { ARENA = 128 << 20 };
+#else
+    enum { ARENA = 48 << 20 };
+#endif
+    enum { PAGE = 4096 };
+    i64 base = SYS(222,0,ARENA,1,0x22,-1,0); // private, read-only, untouched
+    CHECK(base > 0);
+    CHECK(!SYS(215,base,PAGE,0,0,0,0));
+    CHECK(!SYS(215,base+2*PAGE,PAGE,0,0,0,0));
+    i64 fd = SYS(56,-100,"/tmp/spill",0302,0600,0,0);
+    CHECK(fd >= 0);
+    CHECK(!SYS(46,fd,3*PAGE,0,0,0,0));
+    CHECK(!SYS(35,-100,"/tmp/spill",0,0,0,0));
+    i64 addr = SYS(222,0,2*PAGE,3,1,fd,PAGE);
+    CHECK(addr > 0 && (addr+2*PAGE <= base || addr >= base+ARENA));
+    volatile unsigned char *mem = (void *)addr;
+    mem[0] = 17;
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!SYS(57,fd,0,0,0,0,0));
+        CHECK(mem[0] == 17 && mem[PAGE] == 0);
+        mem[PAGE] = 41;
+        quit(0);
+    }
+    reap(pid);
+    unsigned char value = 0;
+    CHECK(SYS(67,fd,&value,1,2*PAGE,0,0) == 1 && value == 41);
+    CHECK(!SYS(57,fd,0,0,0,0,0));
+    CHECK(mem[0] == 17 && mem[PAGE] == 41);
+    CHECK(!SYS(215,addr,2*PAGE,0,0,0,0));
+    CHECK(!SYS(215,base,ARENA,0,0,0,0));
+    SAY(ARCH " fragmented file passed\n");
+}
+
 void _start(void) {
+    reader_turns();
 #ifndef __riscv
     fd_wait_returns();
 #endif
+    fragmented_file();
     busy_peer();
     idle_turns();
     int failed = selector();

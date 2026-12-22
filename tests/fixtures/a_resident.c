@@ -221,6 +221,70 @@ static void path_window(void) {
     CHECK(!SYS(35, -100, b, 0x200, 0, 0, 0));
 }
 
+// Exercise all three entry points on the same live inode. This also checks
+// that a cache hit never relaxes copyout permissions or follows a stale name.
+static void metadata(void) {
+    const char path[] = "/tmp/guest-stat";
+    int fd = SYS(56, -100, path, 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    int alias = SYS(23, fd, 0, 0, 0, 0, 0);
+    CHECK(alias >= 3);
+    i64 child = SYS(220, 17, 0, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!SYS(46, alias, PAGE+1, 0, 0, 0, 0));
+        CHECK(!SYS(52, alias, 0640, 0, 0, 0, 0));
+        quit(0);
+    }
+    reap(child);
+    i64 st[16], named[16], sx[32];
+    CHECK(!SYS(80, fd, st, 0, 0, 0, 0));
+    CHECK(st[6] == PAGE+1 && (st[2] & 0777) == 0640);
+    CHECK(!SYS(79, -100, path, named, 0, 0, 0));
+    for (int i = 0; i < 16; i++) CHECK(st[i] == named[i]);
+    CHECK(!SYS(79, alias, "", named, 0x1000, 0, 0));
+    for (int i = 0; i < 16; i++) CHECK(st[i] == named[i]);
+    CHECK(!SYS(291, -100, path, 0x800, 0x7ff, sx, 0));
+    CHECK(sx[4] == st[1] && sx[5] == st[6] && sx[6] == st[8]);
+    CHECK(!SYS(291, alias, "", 0x1800, 0x7ff, sx, 0));
+    CHECK(sx[4] == st[1] && sx[5] == st[6]);
+    CHECK(SYS(291, -100, path, 0, 0x80000000U, sx, 0) == -22);
+    CHECK(SYS(79, -100, path, st, 0x6000, 0, 0) == -22);
+    CHECK(SYS(79, -100, path, read_only_page, 0, 0, 0) == -14);
+    // The pathname may overlap an unaligned output buffer.
+    for (unsigned i = 0; i < sizeof(path); i++) dst[1+i] = path[i];
+    dst[0] = 0x77;
+    dst[129] = 0x33;
+    CHECK(!SYS(79, -100, dst+1, dst+1, 0, 0, 0));
+    for (int i = 0; i < 128; i++) CHECK(dst[1+i] == ((unsigned char *)st)[i]);
+    CHECK(dst[0] == 0x77 && dst[129] == 0x33);
+    i64 start = SYS(222, 0, PAGE*2, 3, 0x22, -1, 0);
+    CHECK(start > 0);
+    volatile unsigned char *p = (volatile unsigned char *)start;
+    p[PAGE] = 0x5a;
+    CHECK(!SYS(226, p+PAGE, PAGE, 1, 0, 0, 0));
+    CHECK(SYS(79, -100, path, p+PAGE-8, 0, 0, 0) == -14);
+    CHECK(SYS(291, -100, path, 0, 0x7ff, p+PAGE-8, 0) == -14);
+    CHECK(p[PAGE] == 0x5a);
+    CHECK(!SYS(226, p+PAGE, PAGE, 3, 0, 0, 0));
+    CHECK(!SYS(79, -100, path, p+PAGE-8, 0, 0, 0));
+    for (int i = 0; i < 128; i++) CHECK(p[PAGE-8+i] == ((unsigned char *)st)[i]);
+    CHECK(!SYS(215, p, PAGE*2, 0, 0, 0, 0));
+    CHECK(!SYS(35, -100, path, 0, 0, 0, 0));
+    CHECK(SYS(79, -100, path, named, 0, 0, 0) == -2);
+    int fresh = SYS(56, -100, path, 0302, 0600, 0, 0);
+    CHECK(fresh >= 3);
+    CHECK(!SYS(79, -100, path, named, 0, 0, 0));
+    CHECK(named[1] != st[1] && named[6] == 0);
+    CHECK(!SYS(80, alias, st, 0, 0, 0, 0));
+    CHECK(st[6] == PAGE+1 && (st[2] >> 32) == 0);
+    close_fd(fresh);
+    close_fd(alias);
+    close_fd(fd);
+    CHECK(!SYS(35, -100, path, 0, 0, 0, 0));
+    SAY(ARCH " live metadata checks passed\n");
+}
+
 static void names(void) {
     const char *file = "/tmp/test-resident";
     for (int n = 0; n < 64; n++) {
@@ -407,6 +471,7 @@ void _start(void) {
     files();
     pipe_pages();
     names();
+    metadata();
     path_window();
     write_pages();
     signals();
