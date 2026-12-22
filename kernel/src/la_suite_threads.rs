@@ -88,25 +88,70 @@ impl Tasks<'_> {
                 mask,
                 deadline,
             } = task.state
-                && from == key
                 && mask & wake_mask != 0
             {
+                let index = if let Some(keys) = &task.futex_vector {
+                    let Some(index) = keys.iter().position(|k| *k == key) else {
+                        continue;
+                    };
+                    index
+                } else if from == key {
+                    0
+                } else {
+                    continue;
+                };
                 if woken < count {
+                    task.context.regs[4] = index;
                     task.make_ready();
                     woken += 1;
                 } else if let Some((to, limit)) = requeue
                     && moved < limit
                 {
-                    task.state = State::Futex {
-                        key: to,
-                        mask,
-                        deadline,
-                    };
+                    if let Some(keys) = &mut task.futex_vector {
+                        keys[index] = to;
+                    } else {
+                        task.state = State::Futex {
+                            key: to,
+                            mask,
+                            deadline,
+                        };
+                    }
                     moved += 1;
                 }
             }
         }
         woken + moved
+    }
+
+    fn waitv(&mut self, args: [usize; 6], hz: u64) -> Result<Option<isize>, isize> {
+        let count = crate::linux_waitv::validate(args)?;
+        let op = WAIT_BITSET
+            | if args[4] as u32 == 0 {
+                CLOCK_REALTIME
+            } else {
+                0
+            };
+        let mut deadline = futex_deadline(args[3], op, hz)?;
+        let group = self.slots[self.active].vm;
+        let keys =
+            crate::linux_waitv::collect(args[0], count, UserMemory::load, |addr, private| {
+                let key = futex_key(group, addr, private)?;
+                Ok((key, u32::from_le_bytes(word(addr)?)))
+            })?;
+        if deadline.expired(constant_clock::ticks(), hz) {
+            return Err(-110);
+        }
+        // The guest is single-core. No other user task can modify a word
+        // between the last comparison and publishing this wait.
+        let task = &mut self.slots[self.active];
+        task.complete_syscall(0);
+        task.state = State::Futex {
+            key: keys[0],
+            mask: u32::MAX,
+            deadline,
+        };
+        task.futex_vector = Some(keys.into_boxed_slice());
+        Ok(None)
     }
 
     fn futex(&mut self, args: [usize; 6], hz: u64) -> Result<Option<isize>, isize> {
@@ -217,6 +262,7 @@ impl Tasks<'_> {
         let task = &mut self.slots[self.active];
         let result = match id {
             98 => self.futex(args, hz),
+            449 => self.waitv(args, hz),
             99 if args[1] != 24 => Err(-22),
             99 => {
                 task.robust = args[0];
@@ -350,6 +396,7 @@ impl Tasks<'_> {
             status
         };
         let files = &mut *fs.descriptors;
+        self.slots[slot].futex_vector = None;
         files.cancel_record_lock_wait(self.slots[slot].id.pid);
         files.cancel_fifo_open(self.slots[slot].id.pid);
         // Cleanup operates on the dying group's page tables. The caller enters
@@ -373,6 +420,7 @@ impl Tasks<'_> {
                     && self.slots[worker].state.is_live()
                 {
                     files.cancel_fifo_open(self.slots[worker].id.pid);
+                    self.slots[worker].futex_vector = None;
                     self.clear_worker(worker);
                     self.slots[worker].signals.pending = Pending::EMPTY;
                     self.slots[worker].state = State::Free;

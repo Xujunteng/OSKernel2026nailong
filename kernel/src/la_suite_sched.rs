@@ -83,6 +83,9 @@ impl Task {
     }
 
     pub(super) fn make_ready(&mut self) {
+        if matches!(self.state, State::Futex { .. }) {
+            self.futex_vector = None;
+        }
         self.state = State::Ready;
         self.scheduling.at_tail();
     }

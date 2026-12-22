@@ -554,6 +554,8 @@ impl State {
 }
 
 struct Task {
+    // Owned only while blocked on multiple keys. A child never inherits a wait.
+    futex_vector: Option<alloc::boxed::Box<[threads::FutexKey]>>,
     retry_pipe_read: bool,
     select_wait: Option<select::Wait>,
     socket_wait: Option<socket::Retry>,
@@ -605,6 +607,7 @@ static mut EXEC_INPUT: crate::linux_exec::ExecInput = crate::linux_exec::ExecInp
 
 impl Task {
     const EMPTY: Self = Self {
+        futex_vector: None,
         retry_pipe_read: false,
         select_wait: None,
         socket_wait: None,
@@ -1793,6 +1796,7 @@ impl<'a> Tasks<'a> {
         }
         *next_pid += 1;
         let mut task = Task {
+            futex_vector: None,
             select_wait: None,
             socket_wait: None,
             unix_wait: None,
@@ -2691,7 +2695,7 @@ pub(super) fn run(
                     task.complete_syscall(task.id.pid as isize);
                     continue;
                 }
-                98..=100 | 113 | 137 => {
+                98..=100 | 113 | 137 | 449 => {
                     if let Some(value) = tasks.thread_syscall(id, args, hz) {
                         tasks.slots[active].complete_syscall(value);
                         continue;

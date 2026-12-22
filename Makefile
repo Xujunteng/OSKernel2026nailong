@@ -252,6 +252,8 @@ test: test-elf test-la-dispatch-timer
 	build/time-host-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests
 	build/linux-vm-tests
+	rustc --edition=2024 --test common/linux_waitv.rs -o build/linux-waitv-tests
+	build/linux-waitv-tests
 	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
 	build/ltp-budget-tests
 	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' --cfg 'feature="ltp-early-stop"' os/src/disk/suite/target_budget.rs -o build/ltp-early-tests

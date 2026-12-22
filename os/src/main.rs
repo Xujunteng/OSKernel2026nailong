@@ -96,6 +96,9 @@ mod linux_times;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_wait.rs"]
 mod linux_wait;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_waitv.rs"]
+mod linux_waitv;
 mod loader;
 mod logging;
 pub mod mm;
