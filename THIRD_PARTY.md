@@ -206,3 +206,5 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 ## 短文件生命周期与属性查询
 
 2026-12-21 查阅 [Gensokyo 的 lmbench 优化记录](https://gitlab.eduxiji.net/T2026145329913079/gensokyo/-/blob/764aea4a3cdebbb3afbde1a8aa7b9b257d2cc10c/docs/stages/2026-12-16-phase30-lmbench-sprint-and-latfs-quota.md#L12-26)。参考了在目录查找时保存删除位置、检查配额对吞吐测量影响的思路。在本仓库的 RAM 目录冲突链上独立实现位置检查、单次调用内的复用和回归测试，未引入对方源码、二进制或依赖。对照方法见[双架构复核记录](docs/a-lmbench-file-lifecycle.md)。
+
+2026-12-22 复核 #134 时查阅 [IOzone 手册第 9 页](https://www.iozone.org/docs/IOzone_msword_98.pdf#page=9)、[LTP 20240524 的 mmap3](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/mem/mtest06/mmap3.c#L70-L185) 和 [LTP 测试框架](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c#L1569-L1590)，用于核对多进程停止计量、映射失败清理与定时退出条件。调度、共享映射与回归均在本仓库独立实现，未引入外部代码或依赖。
