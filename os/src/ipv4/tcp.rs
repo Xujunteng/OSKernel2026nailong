@@ -123,6 +123,8 @@ pub(super) struct Table {
     entries: Vec<Descriptor>,
     closing: Vec<Closing>,
     quiet: VecDeque<TimeWait>,
+    // 最多保留一对离线对象。按分配粒度计，两个方向合计至多 320 KiB。
+    idle_local: Vec<tcp::Socket<'static>>,
     burst: Option<Burst>,
     settled: Option<Instant>,
 }
@@ -132,6 +134,11 @@ struct Burst {
     pending: bool,
 }
 impl Table {
+    #[inline(never)]
+    fn release_idle(&mut self) {
+        self.idle_local.clear();
+    }
+
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -200,6 +207,64 @@ impl Network {
             Device::Wire => self.wire.as_mut().unwrap().sockets.remove(h.socket),
         };
     }
+
+    // 只接收已经可以从协议栈移除的连接。TIME_WAIT 元组仍按原期限
+    // 单独保留。设备连接和未读完的数据一律不缓存。
+    fn remove_completed(&mut self, h: Handle) {
+        if h.device != Device::Local || self.tcp.idle_local.len() >= 2 {
+            self.remove(h);
+            return;
+        }
+        let smoltcp::socket::Socket::Tcp(mut s) = self.sockets.remove(h.socket) else {
+            unreachable!()
+        };
+        if s.recv_capacity() > LOCAL_RINGS.rx
+            || s.send_capacity() > LOCAL_RINGS.tx
+            || s.recv_queue() != 0
+            || s.send_queue() != 0
+            || !matches!(s.state(), State::Closed | State::TimeWait)
+            || !self
+                .tcp
+                .entries
+                .iter()
+                .any(|e| matches!(e.phase, Phase::Listener { .. }))
+            || self.tcp.idle_local.try_reserve_exact(1).is_err()
+        {
+            return;
+        }
+        // 此时已不在 SocketSet 中。abort 只将离线对象置回 Closed，不发包。
+        s.abort();
+        self.tcp.idle_local.push(s);
+    }
+
+    fn fresh_socket(
+        &mut self,
+        device: Device,
+        nodelay: bool,
+        sizes: BufferSizes,
+    ) -> Result<tcp::Socket<'static>> {
+        // 仅复用双向容量都精确匹配的本机缓冲区。异构流量不能改变显式
+        // SO_SNDBUF/SO_RCVBUF 或回退路径。没有匹配项便把内存还给堆。
+        let spare = &mut self.tcp.idle_local;
+        let index = spare
+            .iter()
+            .position(|s| s.recv_capacity() == sizes.rx && s.send_capacity() == sizes.tx);
+        let mut s = match (device, index) {
+            (Device::Local, Some(i)) => spare.swap_remove(i),
+            _ => {
+                self.tcp.release_idle();
+                return tcp_socket(nodelay, sizes);
+            }
+        };
+        // smoltcp 的 listen/connect 在重新加入接口前重置队列、组装器和
+        // 连接元组。配置项在这里按新端点重设，任何失败直接丢弃该对象。
+        debug_assert_eq!(s.state(), State::Closed);
+        s.set_timeout(None);
+        s.set_ack_delay(None);
+        s.set_nagle_enabled(!nodelay);
+        Ok(s)
+    }
+
     fn pump(&mut self) {
         self.tcp.burst = None;
         self.tcp.settled = None;
@@ -315,7 +380,7 @@ impl Network {
             let h = entry.handle;
             let s = self.sock(h);
             if s.state() == State::Closed {
-                self.remove(h);
+                self.remove_completed(h);
                 self.tcp.closing.remove(i);
             } else if h.device == Device::Local
                 && s.state() == State::TimeWait
@@ -336,7 +401,7 @@ impl Network {
                     continue;
                 }
                 self.tcp.quiet.push_back(quiet);
-                self.remove(h);
+                self.remove_completed(h);
                 self.tcp.closing.remove(i);
             }
         }
@@ -390,7 +455,7 @@ impl Network {
     fn passive(&mut self, device: Device, index: usize) -> Result<Handle> {
         let listener = &self.tcp.entries[index];
         let local = listener.local;
-        let mut s = tcp_socket(listener.nodelay, listener.buffers)?;
+        let mut s = self.fresh_socket(device, listener.nodelay, listener.buffers)?;
         s.listen(local.listen()).map_err(|_| -22isize)?;
         Ok(self.install(device, s))
     }
@@ -524,7 +589,7 @@ impl Network {
     // that SYN. Do not charge the larger ring to every backlog entry.
     // Replacing an idle listener must not disturb any in-flight handshake.
     fn prepare_local_pair(
-        &self,
+        &mut self,
         to: Endpoint,
         nodelay: bool,
     ) -> Option<(tcp::Socket<'static>, Handle, tcp::Socket<'static>)> {
@@ -545,14 +610,21 @@ impl Network {
             .copied()
             .filter(|h| h.device == Device::Local && self.sock(*h).state() == State::Listen)
             .min_by_key(|h| h.socket)?;
+        let (local, passive_nodelay) = (listener.local, listener.nodelay);
+        // 匹配的空闲缓冲区将被取出，不匹配的会优先释放，按完整一对核算峰值。
         let used = self.tcp_storage();
         let extra = LOCAL_RINGS.rx.next_power_of_two() + LOCAL_RINGS.tx.next_power_of_two();
         if used + 2 * extra > AUTO_BUDGET {
+            self.tcp.release_idle();
             return None;
         }
-        let mut passive = tcp_socket(listener.nodelay, LOCAL_RINGS).ok()?;
-        passive.listen(listener.local.listen()).ok()?;
-        let active = tcp_socket(nodelay, LOCAL_RINGS).ok()?;
+        let mut passive = self
+            .fresh_socket(Device::Local, passive_nodelay, LOCAL_RINGS)
+            .ok()?;
+        passive.listen(local.listen()).ok()?;
+        let active = self
+            .fresh_socket(Device::Local, nodelay, LOCAL_RINGS)
+            .ok()?;
         Some((active, h, passive))
     }
     fn connect_tcp(&mut self, id: SocketId, mut to: Endpoint, nonblocking: bool) -> Result<()> {
@@ -605,15 +677,16 @@ impl Network {
             return Err(-99);
         }
         let e = &self.tcp.entries[i];
+        let (fixed, nodelay, buffers) = (e.buffers_fixed, e.nodelay, e.buffers);
         // Only auto-size a local pair when neither end pinned a buffer.
         // If allocation fails, fall back without disturbing the passive slot.
         let (mut s, pending) = if device == Device::Local
-            && !e.buffers_fixed
-            && let Some((active, h, passive)) = self.prepare_local_pair(to, e.nodelay)
+            && !fixed
+            && let Some((active, h, passive)) = self.prepare_local_pair(to, nodelay)
         {
             (active, Some((h, passive)))
         } else {
-            (tcp_socket(e.nodelay, e.buffers)?, None)
+            (self.fresh_socket(device, nodelay, buffers)?, None)
         };
         s.set_timeout(Some(Duration::from_millis(CONNECT_LIMIT_MS as u64)));
         let iface = match device {
@@ -717,7 +790,7 @@ impl Network {
     fn retire(&mut self, h: Handle, local: Endpoint, reuse: bool) {
         self.sock_mut(h).close();
         if self.sock(h).state() == State::Closed {
-            self.remove(h);
+            self.remove_completed(h);
             return;
         }
         // Keep the smoltcp socket after the last fd closes so queued payload
@@ -753,6 +826,7 @@ impl Network {
                 for h in slots {
                     self.remove(h);
                 }
+                self.tcp.release_idle();
             }
             Phase::Connecting { handle, .. } | Phase::Stream(handle) => {
                 self.retire(handle, e.local, e.reuse_address)
@@ -779,6 +853,7 @@ impl Network {
             self.remove(entry.handle);
         }
         self.tcp.quiet.clear();
+        self.tcp.release_idle();
     }
 }
 pub(crate) fn membership(id: SocketId, group: [u8; 4], interface: u32, join: bool) -> Result<()> {
