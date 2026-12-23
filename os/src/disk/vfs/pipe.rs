@@ -4,6 +4,18 @@
 use super::ram::{BLOCK, Ram};
 
 impl super::FileState {
+    // A dispatch hint only. The transfer itself still checks flags, owner,
+    // notification state, peer lifetime and backpressure in resident_pipe_io.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn anonymous_pipe(&self, fd: usize) -> bool {
+        use super::Object;
+        self.fd(fd).is_ok_and(|entry| {
+            self.files[entry.slot()].as_ref().is_some_and(|file| {
+                matches!(file.object, Object::PipeRead(_) | Object::PipeWrite(_))
+            })
+        })
+    }
+
     /// An empty, blocking anonymous reader can use the same fd snapshot
     /// and wait queue as the normal dispatcher. Other misses (including
     /// EOF, nonblocking, async, packet and named pipes) need full dispatch.

@@ -20,6 +20,9 @@ static mut ROOTS: [Root; 2] = [const { Root([0; 512]) }; 2];
 static mut STACK: Stack = Stack([0; crate::config::KERNEL_STACK_SIZE]);
 static KERNEL: AtomicUsize = AtomicUsize::new(0);
 static OWNER: AtomicUsize = AtomicUsize::new(0);
+// Token of the inactive root. Like OWNER it is meaningful only while KERNEL
+// is installed and no user or supervisor page table has been modified.
+static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
 // A synchronous copyout can itself materialise a deferred or COW leaf.
@@ -40,6 +43,7 @@ pub(crate) fn leave() {
             satp::write(satp::Satp::from_bits(kernel));
             core::arch::asm!("sfence.vma", options(nostack));
         }
+        PREVIOUS.store(0, Relaxed);
         KERNEL.store(0, Relaxed);
     }
 }
@@ -51,27 +55,42 @@ fn root(token: usize) -> *const Root {
 pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
     cx.inline_sp = 0;
     let active = satp::read().bits();
+    let roots = addr_of_mut!(ROOTS).cast::<Root>();
+    let current = root(active);
+    let first = current == roots.cast_const();
     let mut resume = active;
-    if KERNEL.load(Relaxed) == 0 || CHANGED.load(Relaxed) || OWNER.load(Relaxed) != user {
-        let roots = addr_of_mut!(ROOTS).cast::<Root>();
-        let shadow = roots.wrapping_add(usize::from(root(active) == roots.cast_const()));
-        // SAFETY: the scratch root is inactive. The kernel and user roots
-        // are distinct live page frames, both directly addressable.
-        let installed = unsafe {
-            mm::suite_root::compose(
-                &mut (*shadow).0,
-                &(*root(user)).0,
-                &(*root(cx.kernel_satp)).0,
-                crate::device_tree::memory_end(),
-                cx.kernel_sp
-                    .saturating_sub(crate::config::KERNEL_STACK_SIZE),
-            )
-        };
+    let kernel = KERNEL.load(Relaxed);
+    let owner = OWNER.load(Relaxed);
+    let clean = kernel != 0
+        && kernel == cx.kernel_satp
+        && !CHANGED.load(Relaxed)
+        && (first || current == roots.wrapping_add(1).cast_const());
+    if !clean || owner != user {
+        let shadow = roots.wrapping_add(usize::from(first));
+        // With unchanged page tables the other scratch root may already
+        // describe the returning address space. A VM edit invalidates both
+        // tags and leave() deactivates the pair before any root is freed.
+        // __restore still changes satp and flushes on every root switch.
+        let reuse = clean && user != 0 && PREVIOUS.load(Relaxed) == user;
+        // SAFETY: only the inactive scratch root is written. The kernel
+        // and user roots are distinct live, directly mapped page frames.
+        let installed = reuse
+            || unsafe {
+                mm::suite_root::compose(
+                    &mut (*shadow).0,
+                    &(*root(user)).0,
+                    &(*root(cx.kernel_satp)).0,
+                    crate::device_tree::memory_end(),
+                    cx.kernel_sp
+                        .saturating_sub(crate::config::KERNEL_STACK_SIZE),
+                )
+            };
         if !installed {
             leave();
             return None;
         }
         resume = (8usize << 60) | ((shadow as usize) >> 12);
+        PREVIOUS.store(if clean { owner } else { 0 }, Relaxed);
         OWNER.store(user, Relaxed);
         CHANGED.store(false, Relaxed);
         KERNEL.store(cx.kernel_satp, Relaxed);

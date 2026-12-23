@@ -422,6 +422,8 @@ unsafe fn inline_other(
     }
 }
 
+const SHORT_IO_BYTES: usize = 128;
+
 // Fast I/O still uses the regular pipe queue. When a peer might need
 // a wake, commit only in the outer dispatcher, so it checks that peer
 // before running another user instruction. Only the dispatcher can park.
@@ -431,10 +433,9 @@ fn short_io(
     ptr: usize,
     len: usize,
     write: bool,
-    pipe: bool,
 ) -> Option<usize> {
     let data = resident(ptr, len, !write)?;
-    let mut scratch = [0; 128];
+    let mut scratch = [0; SHORT_IO_BYTES];
     // SAFETY: the resident translation is in private image or stack
     // storage and the task cannot run while we borrow this buffer.
     // A write source can be shared code, so do not borrow it mutably.
@@ -450,10 +451,7 @@ fn short_io(
     if files.resident_device_io(fd, buf, write) {
         return Some(len);
     }
-    if pipe {
-        return files.resident_pipe_io(fd, buf, write);
-    }
-    None
+    files.resident_pipe_io(fd, buf, write)
 }
 
 // The current task is stopped for the whole transfer. Resolve only
@@ -486,7 +484,7 @@ fn dispatch_pipe(
     {
         return Some(Ok(n));
     }
-    if let Some(n) = short_io(files, fd, ptr, len, id == 64, true) {
+    if let Some(n) = short_io(files, fd, ptr, len, id == 64) {
         return Some(Ok(n));
     }
     if id == 63 && resident(ptr, len, true).is_some() {
@@ -791,6 +789,53 @@ type Spare = Option<AddressSpace<'static>>;
 static mut SPARE_TABLES: [[Table; TABLE_COUNT]; STANDBY] =
     [const { [const { Table::EMPTY }; TABLE_COUNT] }; STANDBY];
 
+// A slot names a physical table bank. Keep its translation tag, sparse
+// leaves and dirty bitmap together, moving only indices on a switch.
+// STANDBY denotes the primary bank supplied by the caller.
+struct RootBanks<'a> {
+    primary: &'a mut AddressSpace<'static>,
+    spare: &'a mut [Spare; STANDBY],
+    active: usize,
+    slots: [usize; STANDBY],
+}
+
+impl<'a> RootBanks<'a> {
+    fn new(primary: &'a mut AddressSpace<'static>) -> Self {
+        static mut SPARE: [Spare; STANDBY] = [const { None }; STANDBY];
+        // SAFETY: a single boot hart owns one case until finish and drop.
+        // Keep the descriptors off the trap stack and initialize lazily.
+        let spare = unsafe { &mut *addr_of_mut!(SPARE) };
+        debug_assert!(spare.iter().all(Option::is_none));
+        Self {
+            primary,
+            spare,
+            active: STANDBY,
+            slots: core::array::from_fn(|i| i),
+        }
+    }
+
+    fn exchange(&mut self, bank: usize) {
+        core::mem::swap(&mut self.active, &mut self.slots[bank]);
+    }
+
+    fn current(&mut self) -> &mut AddressSpace<'static> {
+        let index = self.active;
+        if index == STANDBY {
+            self.primary
+        } else {
+            self.spare[index].get_or_insert_with(|| spare_tables(index))
+        }
+    }
+}
+
+impl Drop for RootBanks<'_> {
+    fn drop(&mut self) {
+        // The caller owns the primary bank. Release only the parked
+        // descriptors before the next case can initialize their storage.
+        self.spare.fill_with(|| None);
+    }
+}
+
 fn spare_tables(index: usize) -> AddressSpace<'static> {
     // SAFETY: the sole hart creates one address space per disjoint bank.
     // No previous suite holds a live root here. Never initialize twice
@@ -829,19 +874,10 @@ struct Tasks<'a> {
     scheduled_at: u64,
     family_divisor: u64,
     reschedule_after_dispatch: bool,
-    spare: &'a mut [Spare; STANDBY],
     parked: [Option<usize>; STANDBY],
     evict: usize,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
-}
-
-impl Drop for Tasks<'_> {
-    fn drop(&mut self) {
-        // A switch may have left the primary table in a standby slot.
-        // Release every borrow before the next case reinitializes it.
-        self.spare.fill_with(|| None);
-    }
 }
 
 impl<'a> Tasks<'a> {
@@ -915,11 +951,6 @@ impl<'a> Tasks<'a> {
         // Only the boot hart enters a case. Keep the saved GPR/FPU contexts out of the trap stack.
         static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
-        static mut SPARE: [Spare; STANDBY] = [const { None }; STANDBY];
-        // SAFETY: same exclusive case lifetime as SLOTS. Keep the bank
-        // descriptors out of the boot stack, allocate them on first use.
-        let spare = unsafe { &mut *addr_of_mut!(SPARE) };
-        debug_assert!(spare.iter().all(Option::is_none));
         slots.fill_with(|| Task::EMPTY);
         slots[0] = Task {
             id,
@@ -955,7 +986,6 @@ impl<'a> Tasks<'a> {
             scheduled_at: now,
             family_divisor: 1,
             reschedule_after_dispatch: false,
-            spare,
             parked: [None; STANDBY],
             evict: 0,
             kernel_slice: None,
@@ -1076,7 +1106,7 @@ impl<'a> Tasks<'a> {
         &mut self,
         slot: usize,
         queue: DispatchQueue,
-        space: &mut AddressSpace<'static>,
+        roots: &mut RootBanks<'_>,
         fs: &mut crate::vfs::FileState,
     ) {
         let owner = self.slots[slot].group;
@@ -1094,19 +1124,20 @@ impl<'a> Tasks<'a> {
                     self.evict = (cursor + 1) % STANDBY;
                     cursor
                 });
-                let spare = self.spare[bank].get_or_insert_with(|| spare_tables(bank));
-                core::mem::swap(space, spare);
+                roots.exchange(bank);
                 self.parked[bank] = keep.then_some(old);
             }
+            let space = roots.current();
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-            let mapping = self.slots[owner].mapping;
             if restored {
                 // SAFETY: switch the software address view with its root
                 // on the only hart. needs_flush checks the physical PGD.
-                unsafe { addr_of_mut!(CURRENT_MAPPING).write(mapping) };
+                unsafe {
+                    (*addr_of_mut!(CURRENT_MAPPING)).restore_from(&self.slots[owner].mapping)
+                };
                 suite_vm::restore(vm);
             } else {
-                activate_image(space, mapping, None);
+                activate_image(space, self.slots[owner].mapping, None);
                 suite_vm::select(vm, space);
             }
         }
@@ -1401,6 +1432,15 @@ impl<'a> Tasks<'a> {
                         } else if !task.stopped && !task.vfork_wait {
                             self.quiet.leader(slot, task.id.parent_pid);
                         }
+                    }
+                    // An untimed futex waiter cannot become ready by polling.
+                    // wake_futex scans used_slots (including parked tasks).
+                    // Wakes, signals and exits invalidate this snapshot.
+                    State::Futex { deadline, .. }
+                        if deadline == clock::Deadline::counter(u64::MAX) =>
+                    {
+                        self.readers[slot] = None;
+                        self.quiet.sleep(slot, true);
                     }
                     State::LocalIoWait(w) if w.independent_poll(files) => {
                         self.readers[slot] = w.reader_queue();
@@ -2149,6 +2189,7 @@ pub(super) fn run(
         )
     };
     trace_process(format_args!("begin root={}", root.pid));
+    let mut roots = RootBanks::new(space);
     let mut tasks = Tasks::new(root, context, mapping, hz, actions, process_cpu);
     #[cfg(feature = "ltp-target-timeout")]
     tasks.target_budget.start(root.pid, hz, fs.target_seconds);
@@ -2160,6 +2201,7 @@ pub(super) fn run(
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        let space = roots.current();
         let resumed = after_return.take() == Some(tasks.active);
         let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
@@ -2179,7 +2221,7 @@ pub(super) fn run(
         tasks.take_job_stop();
         if !tasks.runnable(tasks.active) {
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
-                tasks.switch(next.slot, next.queue, space, fs.descriptors);
+                tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
                 continue;
             }
             break;
@@ -2212,7 +2254,7 @@ pub(super) fn run(
                 continue;
             }
             tasks.charge_dispatch(next.slot, next.queue, now);
-            tasks.switch(next.slot, next.queue, space, fs.descriptors);
+            tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
             continue;
         }
         let mut deadline = tasks
@@ -2261,7 +2303,7 @@ pub(super) fn run(
             }
             tasks.exit_task(active, sig, true, space, fs);
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
-                tasks.switch(next.slot, next.queue, space, fs.descriptors);
+                tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
                 continue;
             }
             break;
@@ -2342,7 +2384,7 @@ pub(super) fn run(
                 task.context.regs[5],
                 task.context.regs[6],
             ];
-            if let Some(n) = short_io(fs.descriptors, fd, ptr, len, false, true) {
+            if let Some(n) = short_io(fs.descriptors, fd, ptr, len, false) {
                 task.complete_syscall(n as isize);
                 if !inline_pipes || observer.is_some_and(|w| !w.unrelated_pipe(fs.descriptors, fd))
                 {
@@ -2447,6 +2489,21 @@ pub(super) fn run(
                             call @ (63 | 64 | 67 | 68) => {
                                 let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                                 let write = matches!(call, 64 | 68);
+                                // Only classify transfers that fit the short buffer.
+                                // Skip RAM probing for a pipe. Wakeups, blocking and
+                                // buffers we cannot borrow stay with the dispatcher.
+                                if matches!(call, 63 | 64)
+                                    && (1..=SHORT_IO_BYTES).contains(&len)
+                                    && fs.descriptors.anonymous_pipe(fd)
+                                {
+                                    if inline_pipes
+                                        && observer
+                                            .is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd))
+                                    {
+                                        return short_io(fs.descriptors, fd, ptr, len, write);
+                                    }
+                                    return None;
+                                }
                                 let off = (call >= 67).then_some(ctx.regs[7] as i64);
                                 let ticks = ctx.trap_ticks();
                                 if len != 0
@@ -2508,17 +2565,6 @@ pub(super) fn run(
                                     limits.fsize.soft,
                                     ticks,
                                 )
-                                .or_else(|| {
-                                    if matches!(call, 63 | 64)
-                                        && inline_pipes
-                                        && observer
-                                            .is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd))
-                                    {
-                                        short_io(fs.descriptors, fd, ptr, len, write, true)
-                                    } else {
-                                        None
-                                    }
-                                })
                             }
                             62 => {
                                 let res = fs.descriptors.fast_ram_lseek(
@@ -3077,7 +3123,7 @@ pub(super) fn run(
                             if let Some(next) = tasks.next_ready(constant_clock::ticks())
                                 && next.slot != active
                             {
-                                tasks.switch(next.slot, next.queue, space, fs.descriptors);
+                                tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
                             }
                         }
                         continue;
@@ -3375,7 +3421,7 @@ pub(super) fn run(
         // next_runnable may idle to a sleeping task's deadline.
         tasks.finish_kernel_slice();
         match tasks.next_runnable(case_limit, fs.descriptors) {
-            Some(next) => tasks.switch(next.slot, next.queue, space, fs.descriptors),
+            Some(next) => tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors),
             None => break,
         }
     }
@@ -3400,7 +3446,7 @@ pub(super) fn run(
             }
         }
     }
-    suite_vm::finish(space, fs.descriptors);
+    suite_vm::finish(roots.current(), fs.descriptors);
     missing.report();
     if forked > 0 {
         crate::suite::reportln!("[c-suite] forks={} waits_reaped={}", forked, reaped);

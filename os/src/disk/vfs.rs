@@ -731,6 +731,19 @@ pub(crate) struct LocalFdWait {
 }
 
 impl LocalFdWait {
+    /// A wake only hints at readable data. Never reuse a read after the table,
+    /// close epoch or anonymous endpoint has changed, including dup3 and fork.
+    #[cfg(any(test, target_arch = "riscv64"))]
+    pub(crate) fn same_pipe_reader(&self, files: &FileState, fd: usize) -> bool {
+        self.pipe_reader.is_some()
+            && files.local_io_wait(63, fd).is_some_and(|now| {
+                self.table == now.table
+                    && self.closed == now.closed
+                    && self.poll == now.poll
+                    && self.pipe_reader == now.pipe_reader
+            })
+    }
+
     /// A private table cannot be closed or shared while its sole owner
     /// sleeps. Only single-fd local polls rely on poll_generation alone.
     #[cfg(target_arch = "loongarch64")]
@@ -1644,7 +1657,7 @@ impl FileState {
         if !matches!(syscall, 63..=66 | 206 | 207 | 211 | 212) {
             return None;
         }
-        let (_, file) = self.open_file(fd).ok()?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let interest = match (syscall, file.object) {
             (63 | 65, Object::PipeRead(_)) | (63 | 65 | 207 | 212, Object::UnixStream(_)) => POLLIN,
             // Streams can send a prefix. Atomic pipe writes need a specific

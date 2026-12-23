@@ -19,8 +19,8 @@ pub struct FrameTracker {
 
 /// Zero the full page in aligned groups without a call to the generic byte fill.
 fn clear_frame(page: PhysPageNum) {
-    const { assert!(PAGE_SIZE.is_multiple_of(64)) };
-    for block in page.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>() {
+    const { assert!(PAGE_SIZE.is_multiple_of(256)) };
+    for block in page.get_mut::<[[u64; 32]; PAGE_SIZE / 256]>() {
         for word in block {
             // SAFETY: this frame is exclusively owned and page-aligned. Volatile
             // stores keep the RV compiler from folding the loop back into memset.

@@ -279,11 +279,11 @@ fn data(id: u16) -> *mut u8 {
 /// # Safety
 /// The caller must own a full, aligned frame with no live readers.
 unsafe fn clear_frame(dst: *mut u8) {
-    const { assert!(PAGE.is_multiple_of(64)) };
+    const { assert!(PAGE.is_multiple_of(256)) };
     let words = dst.cast::<u64>();
     debug_assert!(words.is_aligned());
-    for base in (0..PAGE / 8).step_by(8) {
-        for i in base..base + 8 {
+    for base in (0..PAGE / 8).step_by(32) {
+        for i in base..base + 32 {
             // SAFETY: the caller pins this page for the entire clear.
             // Keep aligned stores rather than lowering to byte memset.
             unsafe { words.add(i).write_volatile(0) };

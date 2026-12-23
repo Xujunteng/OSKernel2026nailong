@@ -138,6 +138,8 @@ LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QE
 
 LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)
 
+2026-12-22，B 使用 Codex 辅助，在团队既有的页框清零、RV 陷入返回路径上减少重复工作，新增独立的 [线程与匿名页测试](tests/fixtures/b_pthread_reuse.c)、[LA 等待路径改动的双架构回归](tests/fixtures/b_futex_quiet.c) 及[运行脚本](scripts/test-b-pthread-reuse.sh)。新增代码按本仓库 GPL-3.0-only 授权。测试离线复用本仓库已有的 LA musl 1.2.5 源包及补丁和外部 RV GNU 工具链，授权沿用各自原文，未引入第三方实现或更改赛题。
+
 2026-12-20，B 使用 Codex 辅助，在团队 LA 单核用户态入口和匿名映射管理器上独立实现数据页首次访问重试。设计参考 [cips-1 的单页对失效说明](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/DESIGN.md)，指令语义核对 [LoongArch 卷一 §4.2.4.7](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html) 和 [Linux v6.12 的 LA TLB 处理](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/mm/tlb.c)。只在同一用户根、单个非全局匿名叶项、原调度期限内重试，保留 VM 普通处理。未移入外队或 Linux 的代码、二进制和依赖，新增实现沿用 GPL-3.0-only。
 
 B 针对合入 #131 后的新主线更新了该路径。LA 首次缺页成功后，在下一次驻留系统调用前丢弃该批次的读写翻译，保留原指令、LSX 上下文和硬件期限。RV 沿用已合并的批内用户根及软件翻译失效机制，只在分配器已有的借用中检查空闲帧。内存压力留给普通缺页路径。使用 Codex 辅助，未新增依赖。
@@ -205,6 +207,8 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），把跨页预检和实际传输接入 FastRamFd 分派，移除对只读用户源构造可变引用的做法。
 
 ## cyclictest 和 lmbench 的设计参考
+
+2026-12-22，B 在团队既有的 RV 双根页表、LA 备用页表和匿名管道路径上，增加未变映射的切换复用和[独立回归](scripts/test-b-pipe-switch.sh)。保留原调度、权限检查和地址翻译失效处理。RV 阻塞读醒来后按当前文件表、关闭计数及队列身份重新确认端点，复用原有整页预检和复制。新增[跨页、信号、短读和权限回归](tests/fixtures/b_pipe_pages.c)，通过同一脚本的 `--pages` 参数运行。团队按 GPL-3.0-only 编写，使用 Codex 辅助，未引入外部代码、二进制或依赖。
 
 2026-12-19 查阅下列公开实现和上游行为。团队在现有 ch5、LA 单核内核及共享 VFS 上独立设计并编写实现与测试，未引入这些仓库的源码、二进制或新的依赖。
 

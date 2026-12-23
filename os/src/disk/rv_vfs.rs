@@ -393,7 +393,13 @@ pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
 
 // The full task stack owns the wakeup and any scheduling point. Resolve
 // every user fragment only once the queue can complete the entire request.
-fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+fn page_pipe_io(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    write: bool,
+    retry: Option<super::vfs::LocalFdWait>,
+) -> Option<usize> {
     let (before, after, count, turn) = {
         let mut files = FILES.exclusive_access();
         let task = crate::task::current_task()?;
@@ -401,6 +407,9 @@ fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize>
             files.select_task(task.tgid(), task.getpid()).ok()?;
         }
         let before = files.pipe_generation();
+        if retry.is_some_and(|wait| !wait.same_pipe_reader(&files, fd)) {
+            return None;
+        }
         let count = files.page_pipe_io(fd, len, write, || {
             let token = task.inner_exclusive_access().get_user_token();
             let access = if write {
@@ -530,7 +539,9 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63 | 64)
         && let Some(value) = match args[2] {
             1..=128 => small_io(args[0], args[1], args[2], id == 64),
-            n if n >= 4096 && n.is_multiple_of(4096) => page_pipe_io(args[0], args[1], n, id == 64),
+            n if n >= 4096 && n.is_multiple_of(4096) => {
+                page_pipe_io(args[0], args[1], n, id == 64, None)
+            }
             _ => None,
         }
     {
@@ -893,6 +904,21 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
         park_file_waiter(after, wake_at, interest);
+        // Only retry a read which has not transferred any bytes.
+        // Re-select the caller, revalidate the endpoint and resolve the entire
+        // user destination again. Partial data, EOF, signals, changed mappings
+        // or a replaced fd still go through the regular retry above.
+        if id == 63
+            && args[2] >= crate::config::PAGE_SIZE
+            && args[2].is_multiple_of(crate::config::PAGE_SIZE)
+            && interest.is_some()
+            && unix_wait.is_none()
+            && wake_at.is_none()
+            && !signals::current_has_deliverable()
+            && let Some(count) = page_pipe_io(args[0], args[1], args[2], false, interest)
+        {
+            return Ok(count as isize);
+        }
     }
 }
 
