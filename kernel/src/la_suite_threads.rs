@@ -387,11 +387,12 @@ impl Tasks<'_> {
     ) {
         let group = self.slots[slot].group;
         self.quiet.clear(); // Also drops entries for departing thread groups.
-        self.parked.fill(None);
         self.posix.exit_thread(group, self.slots[slot].id.pid);
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
-        let status = if crate::linux_core::dumps_core(status)
+        // 完成转储后 wait 状态会带 0x80，页表清理须保留原始信号的判断。
+        let signal_requests_core_dump = crate::linux_core::dumps_core(status);
+        let status = if signal_requests_core_dump
             && self.slots[group].dumpable
             && let Some(dump) = core_dump::encode(&self.slots[slot], &self.slots[group], status)
             && fs.descriptors.write_core(fs.disk, &dump).is_ok()
@@ -417,6 +418,25 @@ impl Tasks<'_> {
         });
         if shared {
             self.clear_worker(slot);
+        }
+        let vm = self.slots[group].vm;
+        let unique_vm = !self.other_vm_user(group);
+        // 普通单进程退出只释放本地址空间的引用。其他进程的驻留页仍由各自
+        // 的映射持有。最后一个 COW 共享者可能保留只读项，由写缺页重新检查。
+        // 线程、共享地址空间、转储或尚有待刷新的映射时沿用完整失效路径。
+        if slot != group
+            || shared
+            || !unique_vm
+            || signal_requests_core_dump
+            || !suite_vm::can_park(vm)
+        {
+            self.parked.fill(None);
+        } else {
+            for saved in &mut self.parked {
+                if *saved == Some(vm) {
+                    *saved = None;
+                }
+            }
         }
         if whole_group && shared {
             for worker in self.used_slots() {
@@ -451,7 +471,7 @@ impl Tasks<'_> {
         if let Some(parent) = self.slots[group].vfork_parent.take() {
             self.slots[parent].vfork_wait = false;
         }
-        if !self.other_vm_user(group) {
+        if unique_vm {
             suite_vm::exit(space, files);
             image_pool::release(self.slots[group].vm);
         }
