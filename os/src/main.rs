@@ -130,6 +130,8 @@ mod user_copy;
 use core::arch::global_asm;
 
 global_asm!(include_str!("entry.asm"));
+#[cfg(feature = "disk-suite")]
+global_asm!(include_str!("memory.S"));
 global_asm!(include_str!(concat!(env!("OUT_DIR"), "/link_app.S")));
 const _: &[u8] = include_bytes!("linker-qemu.ld");
 
