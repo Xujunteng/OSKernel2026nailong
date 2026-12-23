@@ -19,10 +19,11 @@ pub(crate) mod ext4;
 mod pci;
 #[path = "../../os/src/disk/sector_cache.rs"]
 mod sector_cache;
+#[path = "la_disk/window.rs"]
+mod window;
 use pci::Pci;
 use sector_cache::{
-    BLOCK_BYTES, FLUSH, FLUSH_FEATURE, MAX_TRANSFER_BYTES, READ, READAHEAD_BLOCKS,
-    SECTORS_PER_BLOCK, SectorCache, SectorView, WRITE,
+    BLOCK_BYTES, FLUSH, FLUSH_FEATURE, MAX_TRANSFER_BYTES, READ, SectorCache, SectorView, WRITE,
 };
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
@@ -364,22 +365,14 @@ impl DiskDevice {
         if self.cache.copy_sectors(sector, dst) {
             return Ok(());
         }
-        let max_sectors = self.sectors.saturating_sub(sector);
-        let avail_blocks = (max_sectors / SECTORS_PER_BLOCK as u64) as usize;
-        let requested_blocks = dst.len() / BLOCK_BYTES;
-        let fetch_blocks = requested_blocks
-            .clamp(READAHEAD_BLOCKS, MAX_TRANSFER_BYTES / BLOCK_BYTES)
-            .min(avail_blocks.max(requested_blocks));
-        let fetch_bytes = fetch_blocks * BLOCK_BYTES;
-        self.request(READ, sector, fetch_bytes, None)?;
-        // SAFETY: completion and its memory barrier returned ownership of the
-        // static DMA buffer. Copy out the requested prefix and cache the window.
-        unsafe {
+        let read = window::plan(sector, dst.len(), self.sectors);
+        self.request(READ, read.first, read.bytes, None)?;
+        // SAFETY: 完成屏障已归还 DMA 缓冲，窗口上限不超过静态数组，后续请求前完成复制。
+        let fetched = unsafe {
             let dma_ptr = core::ptr::addr_of!((*self.dma).data).cast::<u8>();
-            core::ptr::copy_nonoverlapping(dma_ptr, dst.as_mut_ptr(), dst.len());
-            let fetched = core::slice::from_raw_parts(dma_ptr, fetch_bytes);
-            self.cache.insert_sectors(sector, fetched);
-        }
+            core::slice::from_raw_parts(dma_ptr, read.bytes)
+        };
+        read.finish(fetched, dst, self.cache);
         Ok(())
     }
 

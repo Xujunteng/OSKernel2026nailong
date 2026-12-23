@@ -9,6 +9,8 @@ macro_rules! println {
 mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../kernel/src/la_disk/window.rs"]
+mod la_window;
 #[path = "../os/src/disk/suite/ltp_device.rs"]
 mod ltp_device;
 #[path = "../os/src/disk/sector_cache.rs"]
