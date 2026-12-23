@@ -126,6 +126,7 @@ impl Resources {
         // BAR provisioning, so the borrow does not escape or overlap.
         let allocation = unsafe { &mut *addr_of_mut!(ALLOCATION) };
         let index = usize::from(device.slot) * 8 + usize::from(device.function);
+        // 重复发现同一设备功能时沿用原有 BAR。重新分配会使驱动已保存的寄存器地址失效。
         let assigned = allocation.bars[index];
         if assigned.iter().any(Option::is_some) {
             return Ok(assigned);

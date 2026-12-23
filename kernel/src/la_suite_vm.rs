@@ -1234,6 +1234,8 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
         let Some(prot) = vm.layouts[vm.active].page_prot(address) else {
             return false;
         };
+        // 先按异常类型检查读、写或执行权限，再考虑补页。高地址匿名区即使能读零页，
+        // 也不能借这条路径绕过禁止执行的映射属性。
         if prot & access == 0 {
             return false;
         }

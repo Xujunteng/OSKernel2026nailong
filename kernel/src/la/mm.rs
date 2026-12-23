@@ -45,6 +45,8 @@ const PTE_NX: u64 = 1 << 62;
 
 /// Map a range from the host bridge's ECAM or PCI MMIO aperture through DMW1.
 pub fn device_address(physical: usize, bytes: usize) -> Option<NonNull<u8>> {
+    // 整个区间必须落在同一个设备窗口内。这里生成的地址供 CPU 访问寄存器，
+    // 设备队列需要的总线地址由 dma_address 单独校验。
     let end = physical.checked_add(bytes)?;
     if bytes == 0
         || !((physical >= ECAM && end <= ECAM + 0x0800_0000)
@@ -138,6 +140,8 @@ impl Asids {
             return (Some(0), true);
         }
         let mut flush = false;
+        // 页表根地址相同也可能已重建映射。只有页表、返回点和代次都匹配才复用标签。
+        // 低十位回绕时须清空旧翻译并跳过保留的 ASID 0。
         if changed || entry.continuation != Some(pc) || entry.serial >> 10 != self.issued >> 10 {
             self.issued += 1;
             if self.issued & 1023 == 0 {

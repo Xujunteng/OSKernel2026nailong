@@ -130,6 +130,8 @@ fn suite_ram_end<'a>(fdt: &Fdt<'a, (AlignedParser<'a>, Panic)>, dtb_pa: usize) -
         })
         .expect("no QEMU RAM bank contains the RV kernel")
         .min(SUITE_RAM_CEILING);
+    // 分配器只管理内核镜像之后的一段连续内存。遇到保留区就收紧上界，
+    // 即使其后还有可用页，也不能让分配器跨过设备树或固件占用的区域。
     let mut reserve = |start: usize, size: usize| {
         if size != 0 && start.saturating_add(size) > image_end {
             end = end.min(start);

@@ -182,6 +182,7 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         }
     }
     logging::init();
+    // 先从设备树确定可用内存上界和时钟频率，后续页帧分配和定时换算都依赖这两个值。
     device_tree::init(dtb_pa, hart_id);
     #[cfg(feature = "disk-suite")]
     println!(

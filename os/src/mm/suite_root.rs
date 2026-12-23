@@ -31,6 +31,8 @@ pub(crate) fn compose(
 ) -> bool {
     // No huge leaves or conflicts, even invalid software-owned entries.
     // Use the old two-root trampoline if the board or ELF does not fit.
+    // 用户根表中非零但无效的项也可能保存软件状态。先确认三个内核槽位都能借用，
+    // 再写入临时根表，避免回退到双页表路径时留下部分覆盖的映射。
     if end > (RAM + 1) * GIB
         || !(STACK_TOP - GIB..STACK_TOP).contains(&stack_bottom)
         || KERNEL
