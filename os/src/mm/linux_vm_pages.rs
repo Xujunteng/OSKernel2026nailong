@@ -49,6 +49,9 @@ struct TextPage {
 
 enum FileSlot {
     Single(Box<[MappedPage; 1]>),
+    // 一组连续的 RAM 文件页只共享分配，不跨进程共享可变描述符。
+    // 每个下标只有一个拥有者，PTE 引用的元素在最后一个槽释放前不会移动。
+    Batch(Arc<Vec<MappedPage>>, usize),
     Text(Arc<Vec<TextPage>>, usize),
 }
 
@@ -58,6 +61,7 @@ impl core::ops::Deref for FileSlot {
     fn deref(&self) -> &MappedPage {
         match self {
             Self::Single(page) => &page[0],
+            Self::Batch(pages, index) => &pages[*index],
             Self::Text(pages, index) => &pages[*index].page,
         }
     }
@@ -73,14 +77,17 @@ impl FileSlot {
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 Ok(Self::Text(Arc::clone(pages), *index))
             }
-            Self::Single(page) => Ok(Self::Single(page[0].fork(writable)?)),
+            Self::Single(_) | Self::Batch(..) => Ok(Self::Single(self.fork(writable)?)),
         }
     }
 }
 
 impl Drop for FileSlot {
     fn drop(&mut self) {
-        if let Self::Text(pages, index) = self {
+        if let Self::Batch(pages, index) = self {
+            // 部分解除映射也必须立刻归还该页的缓存引用或私有帧。
+            pages[*index].release_resident();
+        } else if let Self::Text(pages, index) = self {
             let entry = &pages[*index];
             if entry
                 .users
@@ -513,6 +520,33 @@ impl UserPages {
                 let text = Arc::new(text);
                 for index in 0..count {
                     fresh.push(Backing::File(FileSlot::Text(Arc::clone(&text), index)));
+                }
+            } else if prot == 1 && source.0.is_ram() && count > 1 {
+                // 分批限制残留空间，避免零散的 munmap 让整个大映射一直占用描述符。
+                const CHUNK: usize = 32;
+                for start in (0..count).step_by(CHUNK) {
+                    let n = (count - start).min(CHUNK);
+                    let mut pages = Vec::new();
+                    if n > 1 && pages.try_reserve_exact(n).is_ok() {
+                        for index in start..start + n {
+                            pages.push(MappedPage::new(
+                                Arc::clone(&source),
+                                file.offset + index * PAGE,
+                            ));
+                        }
+                        let batch = Arc::new(pages);
+                        for index in 0..n {
+                            fresh.push(Backing::File(FileSlot::Batch(Arc::clone(&batch), index)));
+                        }
+                    } else {
+                        for index in start..start + n {
+                            let offset = file.offset + index * PAGE;
+                            fresh.push(Backing::File(FileSlot::Single(MappedPage::reserve(
+                                Arc::clone(&source),
+                                offset,
+                            )?)));
+                        }
+                    }
                 }
             } else {
                 for index in 0..count {
