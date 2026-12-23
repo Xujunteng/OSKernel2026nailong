@@ -573,7 +573,14 @@ impl TaskManager {
         self.ready_queue.insert(index, Ready::new(task));
     }
 
-    fn wake_futex(&mut self, key: &FutexKey, maximum: usize, mask: u32) -> usize {
+    fn wake_futex(
+        &mut self,
+        key: &FutexKey,
+        maximum: usize,
+        mask: u32,
+        local_group: Option<usize>,
+    ) -> (usize, bool) {
+        let mut local = false;
         let mut count = 0;
         let mut i = 0;
         while i < self.sleeping.len() && count < maximum {
@@ -593,19 +600,35 @@ impl TaskManager {
             let mut inner = waiter.inner_exclusive_access();
             inner.task_status = TaskStatus::Ready;
             inner.futex_woken = Some(index as u8);
+            local |= local_group == Some(waiter.tgid())
+                && inner.scheduling.priority == 0
+                && inner.signals.can_dispatch();
             drop(inner);
             self.add(waiter);
             count += 1;
         }
-        count
+        (count, local)
     }
+}
+
+// 仅显式唤醒时考虑同线程组的普通等待者。内核清理、重排和 FIFO 不主动轮转。
+#[cfg(feature = "disk-suite")]
+pub(super) fn user_wake_futex(key: &FutexKey, maximum: usize, mask: u32) -> (usize, bool) {
+    let group = super::with_current_task_ref(|task| {
+        (task.inner_exclusive_access().scheduling.priority == 0).then(|| task.tgid())
+    })
+    .flatten();
+    TASK_MANAGER
+        .exclusive_access()
+        .wake_futex(key, maximum, mask, group)
 }
 
 #[cfg(feature = "disk-suite")]
 pub(super) fn wake_futex(key: &FutexKey, maximum: usize, mask: u32) -> usize {
     TASK_MANAGER
         .exclusive_access()
-        .wake_futex(key, maximum, mask)
+        .wake_futex(key, maximum, mask, None)
+        .0
 }
 
 /// Change the wait key under the same scheduler borrow as the wake. A moved
@@ -618,7 +641,7 @@ pub(super) fn requeue_futex(
     requeue: usize,
 ) -> usize {
     let mut manager = TASK_MANAGER.exclusive_access();
-    let woken = manager.wake_futex(source, wake, u32::MAX);
+    let woken = manager.wake_futex(source, wake, u32::MAX, None).0;
     let mut moved = 0;
     for (_, waiter) in &manager.sleeping {
         if moved == requeue {

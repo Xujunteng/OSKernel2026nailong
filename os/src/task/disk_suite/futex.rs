@@ -66,7 +66,14 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
         Err(e) => return e,
     };
     if matches!(command, WAKE | WAKE_BITSET) {
-        return manager::wake_futex(&key, val as u32 as usize, mask) as isize;
+        let (woken, local) = manager::user_wake_futex(&key, val as u32 as usize, mask);
+        drop(key);
+        // 释放锁后，给同组等待者一次按原队列顺序运行的机会，避免释放者连续
+        // 抢回互斥量。切换前释放映射引用和管理器借用，保留本次实际唤醒数。
+        if local {
+            crate::task::suspend_current_and_run_next();
+        }
+        return woken as isize;
     }
     if command == REQUEUE {
         let (destination, _) = match word(addr2, private) {
