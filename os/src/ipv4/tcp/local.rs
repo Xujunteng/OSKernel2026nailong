@@ -194,6 +194,9 @@ impl Network {
         } else {
             limit
         };
+        // 活动连接扩容优先。分配新的接收队列前先把空闲环形缓冲区
+        // 归还给堆，沿用原来的总量上限和失败回退。
+        self.tcp.idle_local.clear();
         if self.tcp_storage() + cap.next_power_of_two() > AUTO_BUDGET {
             return;
         }
