@@ -373,30 +373,15 @@ unsafe fn inline_other(
         72 => select::resident_ready(files, &ctx.regs[4..10]),
         134 if private_actions => {
             let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
-            let [_, new, old, ..] = args;
-            if new != 0 {
-                resident(new, 24, false)?;
+            // 只有进程组首领持有动作表，工作线程的编号可能超过 LIMIT。
+            let table = actions.get_mut(group)?;
+            // SAFETY: 用户态暂停，两个参数按原有单页权限检查，期间不切换映射。
+            unsafe {
+                crate::resident_signal::with_buffers::<24, _>(args[1], args[2], resident, |io| {
+                    signals.sigaction(table, args, |p, b| io.load(p, b), |p, b| io.store(p, b))
+                        as usize
+                })
             }
-            if old != 0 {
-                resident(old, 24, true)?;
-            }
-            Some(signals.sigaction(
-                // Only group leaders own dispositions. Worker slots may exceed LIMIT.
-                actions.get_mut(group)?,
-                args,
-                |ptr, bytes| {
-                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
-                    // SAFETY: validated readable resident slice.
-                    unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len()) };
-                    Ok(())
-                },
-                |ptr, bytes| {
-                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
-                    // SAFETY: validated writable resident slice.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-                    Ok(())
-                },
-            ) as usize)
         }
         82 | 83 => match files.fast_ram_sync(fast_fd, ctx.regs[4]) {
             Ok(Some(v)) => Some(v),

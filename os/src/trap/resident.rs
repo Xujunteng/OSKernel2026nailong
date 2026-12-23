@@ -119,40 +119,47 @@ fn attempt_other(regs: &[usize; 32]) -> Option<(usize, bool)> {
         99 => Some((crate::task::disk_suite::robust::set(a, b) as usize, false)),
         // The window excludes pending signals. Validate both buffers before
         // changing the mask, including the case of aliased sets.
-        135 if d == 8 => {
-            let token = crate::task::current_user_token();
-            if b != 0 {
-                mm::resident_user_slice(token, b, 8, UserAccess::Read)?;
-            }
-            let exec = if c != 0 {
-                mm::resident_user_slice(token, c, 8, UserAccess::Write)?.1
-            } else {
-                false
-            };
-            Some((
-                crate::task::disk_suite::child_signal::sigprocmask(args) as usize,
-                exec,
-            ))
-        }
+        135 if d == 8 => signal_call::<8>(args, false),
         113 => crate::task::disk_suite::clock::resident_read(a as i32, b),
-        134 if a != 14 => {
-            let token = crate::task::current_user_token();
-            if b != 0 && mm::resident_user_slice(token, b, 32, UserAccess::Read).is_none() {
-                return None;
-            }
-            let wrote_exec = if c != 0 {
-                mm::resident_user_slice(token, c, 32, UserAccess::Write)?.1
-            } else {
-                false
-            };
-            Some((
-                crate::task::disk_suite::signals::sigaction(args) as usize,
-                wrote_exec,
-            ))
-        }
+        134 if a != 14 => signal_call::<32>(args, true),
         op @ (206 | 207) => crate::disk::resident_socket_io(op, args).map(|n| (n, op == 207)),
         _ => None,
     }
+}
+
+// 只有单页读写都通过时才进入信号处理。写入可执行页时仍执行指令同步。
+#[inline]
+fn signal_call<const N: usize>(args: [usize; 6], action: bool) -> Option<(usize, bool)> {
+    use crate::task::disk_suite::{child_signal, signals};
+    let token = crate::task::current_user_token();
+    let mut exec = false;
+    // SAFETY: 本批次不切换用户映射，信号输入在任何输出前读完。
+    let rc = unsafe {
+        crate::resident_signal::with_buffers::<N, _>(
+            args[1],
+            args[2],
+            |p, n, w| {
+                let access = if w {
+                    UserAccess::Write
+                } else {
+                    UserAccess::Read
+                };
+                let (ptr, x) = mm::resident_user_slice(token, p, n, access)?;
+                exec |= w && x;
+                Some(ptr)
+            },
+            |io| {
+                let load = |p, b: &mut [u8]| io.load(p, b);
+                let store = |_, p, b: &[u8]| io.store(p, b);
+                if action {
+                    signals::sigaction_with(args, load, store)
+                } else {
+                    child_signal::sigprocmask_with(args, load, store)
+                }
+            },
+        )?
+    };
+    Some((rc as usize, exec))
 }
 
 // All calls must finish synchronously. A miss must have no visible

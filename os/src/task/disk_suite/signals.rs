@@ -56,15 +56,18 @@ impl Action {
 
     // Native RV has three words. The historical musl identifies its four-word
     // form with SA_RESTORER and places its trampoline before the mask.
-    fn read(address: usize) -> Result<Self, isize> {
+    fn read(
+        address: usize,
+        mut load: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
+    ) -> Result<Self, isize> {
         let mut wire = [0u8; 24];
-        load_user_bytes(address, &mut wire)?;
+        load(address, &mut wire)?;
         let handler = usize::from_ne_bytes(wire[..8].try_into().unwrap());
         let flags = usize::from_ne_bytes(wire[8..16].try_into().unwrap());
         let third = usize::from_ne_bytes(wire[16..].try_into().unwrap());
         let (restorer, mask) = if flags & SA_RESTORER != 0 {
             let mut last = [0; 8];
-            load_user_bytes(address.checked_add(24).ok_or(-14isize)?, &mut last)?;
+            load(address.checked_add(24).ok_or(-14isize)?, &mut last)?;
             (third, u64::from_ne_bytes(last))
         } else {
             (0, third as u64)
@@ -77,7 +80,7 @@ impl Action {
         })
     }
 
-    fn store(self, token: usize, address: usize, extended: bool) -> Result<(), isize> {
+    fn encode(self, extended: bool) -> ([u8; 32], usize) {
         let mut wire = [0u8; 32];
         let words = if extended {
             [self.handler, self.flags, self.restorer, self.mask as usize]
@@ -88,7 +91,7 @@ impl Action {
             dst.copy_from_slice(&value.to_ne_bytes());
         }
         let length = if extended { 32 } else { 24 };
-        copy_to_user(token, address as *mut u8, &wire[..length]).ok_or(-14)
+        (wire, length)
     }
 }
 
@@ -289,12 +292,23 @@ impl ThreadSignals {
     }
 }
 
-pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
+pub(crate) fn sigaction(args: [usize; 6]) -> isize {
+    sigaction_with(args, load_user_bytes, |token, addr, bytes| {
+        copy_to_user(token, addr as *mut u8, bytes).ok_or(-14)
+    })
+}
+
+// 两条入口共享信号校验、ABI、未决信号和忽略动作。新动作必须在写回旧值前完整读完。
+pub(crate) fn sigaction_with(
+    [signo, new, old, size, ..]: [usize; 6],
+    load: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
+    store: impl FnOnce(usize, usize, &[u8]) -> Result<(), isize>,
+) -> isize {
     if size != 8 || !(1..=64).contains(&signo) || (new != 0 && matches!(signo, 9 | 19)) {
         return -22;
     }
     let change = if new != 0 {
-        match Action::read(new) {
+        match Action::read(new, load) {
             Ok(a) => Some(a),
             Err(e) => return e,
         }
@@ -306,10 +320,11 @@ pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
         let inner = task.inner_exclusive_access();
         let mut table = inner.signals.handlers.exclusive_access();
         let extended = change.map_or(table.extended, |a| a.flags & SA_RESTORER != 0);
-        if old != 0
-            && let Err(e) = table.actions[signo - 1].store(inner.get_user_token(), old, extended)
-        {
-            return e;
+        if old != 0 {
+            let (wire, len) = table.actions[signo - 1].encode(extended);
+            if let Err(e) = store(inner.get_user_token(), old, &wire[..len]) {
+                return e;
+            }
         }
         let Some(action) = change else { return 0 };
         table.actions[signo - 1] = action;

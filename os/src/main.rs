@@ -111,6 +111,9 @@ mod net_wire;
 #[path = "../../common/net_wire_probe.rs"]
 mod net_wire_probe;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/resident_signal.rs"]
+mod resident_signal;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/rt_window.rs"]
 mod rt_window;
 mod sbi;
