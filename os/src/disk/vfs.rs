@@ -88,7 +88,7 @@ use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
 mod permissions;
 #[path = "vfs/ram.rs"]
 mod ram;
-pub(crate) use ram::{copy_user_bytes as fast_copy_bytes, fast_zero_bytes};
+pub(crate) use ram::{fast_copy_bytes, fast_zero_bytes};
 
 /// Batch-scoped cache for a regular RAM file descriptor during a single
 /// non-blocking resident/inline syscall batch (no fd/mount/mmap/notify edits).
