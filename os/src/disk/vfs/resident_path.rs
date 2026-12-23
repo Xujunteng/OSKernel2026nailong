@@ -32,7 +32,8 @@ impl PathWindow {
 
     /// Snapshot the pathname before touching file state. A user buffer can
     /// itself be file-backed, so do not keep any borrow of it past this call.
-    #[inline]
+    #[cfg_attr(target_arch = "loongarch64", inline(never))]
+    #[cfg_attr(not(target_arch = "loongarch64"), inline)]
     pub(crate) fn snapshot<'a>(dst: &'a mut [u8; 128], src: &[u8]) -> Option<&'a str> {
         // 最多访问当前已检查页内的 128 字节。只对完整的 8 字节块执行
         // 零字节检测，低位对应地址较小的字节。借位可能影响后续位，
@@ -77,7 +78,8 @@ impl PathWindow {
         }
     }
 
-    #[inline]
+    #[cfg_attr(target_arch = "loongarch64", inline(never))]
+    #[cfg_attr(not(target_arch = "loongarch64"), inline)]
     fn prefix_matches(&self, path: &[u8]) -> bool {
         if path.len() < self.len {
             return false;
