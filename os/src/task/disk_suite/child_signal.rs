@@ -10,12 +10,29 @@ pub(super) const SIGCHLD: usize = 17;
 const SIGSET_SIZE: usize = size_of::<u64>();
 
 fn read_set(address: usize) -> Result<u64, isize> {
+    read_mask(address, load_user_bytes)
+}
+
+fn read_mask(
+    address: usize,
+    load: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
+) -> Result<u64, isize> {
     let mut bytes = [0; SIGSET_SIZE];
-    load_user_bytes(address, &mut bytes)?;
+    load(address, &mut bytes)?;
     Ok(u64::from_le_bytes(bytes) & !signals::UNMASKABLE)
 }
 
-pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
+pub(crate) fn sigprocmask(args: [usize; 6]) -> isize {
+    sigprocmask_with(args, load_user_bytes, |token, addr, bytes| {
+        copy_to_user(token, addr as *mut u8, bytes).ok_or(-14)
+    })
+}
+
+pub(crate) fn sigprocmask_with(
+    [how, set, old, size, ..]: [usize; 6],
+    load: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
+    store: impl FnOnce(usize, usize, &[u8]) -> Result<(), isize>,
+) -> isize {
     if size != SIGSET_SIZE {
         return -22;
     }
@@ -23,7 +40,7 @@ pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
     let change = if set == 0 {
         None
     } else {
-        match read_set(set) {
+        match read_mask(set, load) {
             Ok(mask) => Some(mask),
             Err(error) => return error,
         }
@@ -38,9 +55,7 @@ pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
         (Some(mask), 2) => mask,
         _ => return -22,
     };
-    if old != 0
-        && copy_to_user(task.get_user_token(), old as *mut u8, &prev.to_le_bytes()).is_none()
-    {
+    if old != 0 && store(task.get_user_token(), old, &prev.to_le_bytes()).is_err() {
         return -14;
     }
     task.signals.blocked = next;

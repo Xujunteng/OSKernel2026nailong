@@ -112,6 +112,9 @@ mod net_wire_probe;
 #[path = "loongarch64.rs"]
 mod platform;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/resident_signal.rs"]
+mod resident_signal;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/rt_window.rs"]
 mod rt_window;
 #[cfg(feature = "la-firstcase")]
