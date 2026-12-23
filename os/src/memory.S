@@ -25,6 +25,20 @@ memset:
     li a4, 0x0101010101010101
     mul a1, a1, a4
 .Lfill_aligned:
+    # 内核栈复用仍完整清零，仅将大区间的循环步长提高到 1 KiB。
+    li a4, 1024
+    bltu a2, a4, .Lfill_short
+.Lfill_long:
+    .irp base,0,128,256,384,512,640,768,896
+    .irp off,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
+    sd a1, \base+\off(a3)
+    .endr
+    .endr
+    addi a3, a3, 1024
+    addi a2, a2, -1024
+    bgeu a2, a4, .Lfill_long
+    beqz a2, .Lfill_done
+.Lfill_short:
     li a4, 128
     bltu a2, a4, .Lfill_words
 .Lfill_block:
@@ -81,11 +95,7 @@ memcpy:
     andi a4, a1, 7
     bnez a4, .Lcopy_skew
 .Lcopy_aligned:
-    li t4, 128
-    bltu a2, t4, .Lcopy_medium
-.Lcopy_block:
-    # 分组加载后再写回，避免逐字在两个相同页内偏移之间往返切换。
-    .irp off,0,64
+    .macro b_copy_64 off
     ld a4, \off+0(a1)
     ld a5, \off+8(a1)
     ld a6, \off+16(a1)
@@ -102,7 +112,27 @@ memcpy:
     sd t1, \off+40(a3)
     sd t2, \off+48(a3)
     sd t3, \off+56(a3)
+    .endm
+    # 只有两端对齐且确有 1024 字节可复制时才进入大块路径。
+    li t4, 1024
+    bltu a2, t4, .Lcopy_short
+.Lcopy_long:
+    .irp off,0,64,128,192,256,320,384,448,512,576,640,704,768,832,896,960
+    b_copy_64 \off
     .endr
+    addi a1, a1, 1024
+    addi a3, a3, 1024
+    addi a2, a2, -1024
+    bgeu a2, t4, .Lcopy_long
+    beqz a2, .Lcopy_done
+.Lcopy_short:
+    li t4, 128
+    bltu a2, t4, .Lcopy_medium
+.Lcopy_block:
+    # 分组加载后再写回，避免逐字在两个相同页内偏移之间往返切换。
+    b_copy_64 0
+    b_copy_64 64
+    .purgem b_copy_64
     addi a1, a1, 128
     addi a3, a3, 128
     addi a2, a2, -128
