@@ -136,6 +136,8 @@ compile_error!("The RV ch5 kernel is built from os/: use make build");
 
 #[cfg(target_arch = "loongarch64")]
 global_asm!(include_str!("entry-loongarch64.S"));
+#[cfg(all(target_arch = "loongarch64", feature = "la-suite"))]
+global_asm!(include_str!("memory.S"));
 // Make rustc dep-info track layout edits, so Cargo relinks on linker-only changes.
 // An anonymous unused constant adds no bytes to the kernel image.
 #[cfg(target_arch = "loongarch64")]
