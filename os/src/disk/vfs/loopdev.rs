@@ -715,6 +715,7 @@ impl FileState {
     }
 
     pub(super) fn maybe_autoclear_loop(&mut self, dev: u32) {
+        // 挂载和打开的设备都可能持有后端。自动解绑后再尝试回收此前被阻塞的分离挂载。
         if !is_loop(dev) || self.blocks.overlaps_mount(dev) {
             return;
         }
