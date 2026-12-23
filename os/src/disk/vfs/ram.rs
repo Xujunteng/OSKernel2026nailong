@@ -4193,26 +4193,13 @@ impl Ram {
     }
 }
 
-// Keep file-page transfers on their existing unroll width. Only the
-// validated user-copy entry groups whole fragments in the same loop.
-#[inline]
-unsafe fn fast_copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
-    // SAFETY: the caller pins two valid disjoint ranges for the transfer.
-    unsafe { copy_blocks::<false>(src, dst, len) }
-}
-
-/// Copy a validated, pinned user buffer to or from disjoint kernel storage.
+/// 文件页与已验证的用户缓冲区共用同一条复制路径。
 ///
 /// # Safety
-/// `src..src+len` and `dst..dst+len` must be valid, readable/writable and disjoint.
-#[inline]
-pub(crate) unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
-    // SAFETY: the caller holds the mappings and checks the entire range.
-    unsafe { copy_blocks::<true>(src, dst, len) }
-}
-
+/// 调用方保证整个源区间可读、目标区间可写，二者不重叠且映射在复制期间保持有效。
+/// 此处只处理常规内存，不能用于设备寄存器。
 #[inline(never)]
-unsafe fn copy_blocks<const BULK: bool>(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
     if len == 0 {
         return;
     }
@@ -4263,10 +4250,9 @@ unsafe fn copy_blocks<const BULK: bool>(mut src: *const u8, mut dst: *mut u8, mu
                 copy_64(s.add(24), d.add(24));
             }
         }
-        // Amortize loop bookkeeping on full fragments. Retain the same
-        // load/store sequence and handle sub-block tails exactly.
+        // 只对齐整的 1 KiB 块展开，页首、短尾和错位副本走原有的逐段边界检查。
         const GROUP: usize = 1024;
-        while BULK && len >= GROUP {
+        while len >= GROUP {
             // SAFETY: this group is wholly inside both aligned ranges.
             unsafe {
                 copy_256(s, d);
