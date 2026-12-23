@@ -218,11 +218,12 @@ pub(crate) fn resident_seek_hint() -> (usize, usize) {
 
 #[inline]
 fn sync_resident_seek_hint(files: &mut FileState, batch: &mut ResidentBatch) {
-    if let Some((fd, ptr)) = files.fast_ram_offset_ptr(&batch.fd) {
-        if batch.seek_fd != fd {
-            batch.seek_fd = fd;
-            batch.seek_off_ptr = ptr as usize;
-        }
+    // 同一批次内描述符没有变化时，已登记的偏移地址仍然有效。
+    if !batch.fd.matches(batch.seek_fd)
+        && let Some((fd, ptr)) = files.fast_ram_offset_ptr(&batch.fd)
+    {
+        batch.seek_fd = fd;
+        batch.seek_off_ptr = ptr as usize;
     }
 }
 
