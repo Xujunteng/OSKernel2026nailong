@@ -32,23 +32,66 @@ impl PathWindow {
 
     /// Snapshot the pathname before touching file state. A user buffer can
     /// itself be file-backed, so do not keep any borrow of it past this call.
-    #[inline]
+    #[cfg_attr(target_arch = "loongarch64", inline(never))]
+    #[cfg_attr(not(target_arch = "loongarch64"), inline)]
     pub(crate) fn snapshot<'a>(dst: &'a mut [u8; 128], src: &[u8]) -> Option<&'a str> {
-        let mut high = 0;
-        for (i, (&byte, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
-            if byte == 0 {
-                let path = &dst[..i];
-                return if high < 128 {
-                    // SAFETY: the OR of every byte copied has no high bit.
-                    Some(unsafe { core::str::from_utf8_unchecked(path) })
-                } else {
-                    core::str::from_utf8(path).ok()
-                };
+        // 最多访问当前已检查页内的 128 字节。只对完整的 8 字节块执行
+        // 零字节检测，低位对应地址较小的字节。借位可能影响后续位，
+        // 但首个命中的位置一定是第一个 NUL。
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let n = src.len().min(dst.len());
+        let mut i = 0;
+        let mut high = 0u64;
+        while n - i >= 8 {
+            let bytes = *src[i..].first_chunk::<8>()?;
+            let word = u64::from_le_bytes(bytes);
+            let zero = word.wrapping_sub(ONES) & !word & HIGH;
+            *dst[i..].first_chunk_mut::<8>()? = bytes;
+            high |= word;
+            if zero != 0 {
+                let end = i + (zero.trailing_zeros() / 8) as usize;
+                return Self::checked_path(&dst[..end], high & HIGH == 0);
             }
-            high |= byte;
-            *out = byte;
+            i += 8;
+        }
+        while i < n {
+            let byte = src[i];
+            if byte == 0 {
+                return Self::checked_path(&dst[..i], high & HIGH == 0);
+            }
+            high |= u64::from(byte);
+            dst[i] = byte;
+            i += 1;
         }
         None
+    }
+
+    #[inline(always)]
+    fn checked_path(bytes: &[u8], ascii: bool) -> Option<&str> {
+        if ascii {
+            // SAFETY: 所有已复制字节的最高位均为零。终止符后的内容
+            // 最多会让我们多做一次校验，不会进入返回的路径。
+            Some(unsafe { core::str::from_utf8_unchecked(bytes) })
+        } else {
+            core::str::from_utf8(bytes).ok()
+        }
+    }
+
+    #[cfg_attr(target_arch = "loongarch64", inline(never))]
+    #[cfg_attr(not(target_arch = "loongarch64"), inline)]
+    fn prefix_matches(&self, path: &[u8]) -> bool {
+        if path.len() < self.len {
+            return false;
+        }
+        let mut i = 0;
+        while self.len - i >= 8 {
+            if self.prefix[i..].first_chunk::<8>() != path[i..].first_chunk::<8>() {
+                return false;
+            }
+            i += 8;
+        }
+        self.prefix[i..self.len] == path[i..self.len]
     }
 
     #[inline(always)]
@@ -64,7 +107,7 @@ impl PathWindow {
             return None;
         }
         let name = if let Some(dir) = &self.dir
-            && bytes.starts_with(&self.prefix[..self.len])
+            && self.prefix_matches(bytes)
             && !bytes[self.len..].contains(&b'/')
         {
             let name = &bytes[self.len..];
@@ -371,4 +414,55 @@ fn short_names_stop_at_the_first_nul_and_never_cross_the_checked_slice() {
     assert_eq!(PathWindow::snapshot(&mut copy, &full), None);
     full[127] = 0;
     assert_eq!(PathWindow::snapshot(&mut copy, &full).unwrap().len(), 127);
+}
+
+#[test]
+fn path_snapshot_matches_first_nul_for_every_page_tail() {
+    // 覆盖短尾、非对齐、借位传播、跨字多字节字符和 NUL 后的非法字节。
+    let mut dst = [0u8; 128];
+    for off in 0..8 {
+        for len in 0..=128 {
+            let mut data = [1u8; 144];
+            let src = &mut data[off..off + 136];
+            src[len] = 0;
+            src[len + 2] = 0xff;
+            let expected = core::str::from_utf8(&src[..len]).ok();
+            assert_eq!(PathWindow::snapshot(&mut dst, &src[..len]), None);
+            assert_eq!(
+                PathWindow::snapshot(&mut dst, src),
+                if len < 128 { expected } else { None }
+            );
+        }
+    }
+    for off in 0..16 {
+        let mut data = [b'a'; 32];
+        data[off..off + 6].copy_from_slice("中文".as_bytes());
+        data[off + 6] = 0;
+        data[off + 7] = 0xff;
+        assert_eq!(
+            PathWindow::snapshot(&mut dst, &data),
+            core::str::from_utf8(&data[..off + 6]).ok()
+        );
+        data[off + 5] = 0;
+        assert_eq!(PathWindow::snapshot(&mut dst, &data), None);
+    }
+}
+
+#[test]
+fn path_prefix_compares_every_byte_and_rejects_shorter_names() {
+    let mut window = PathWindow::new();
+    let mut path = [b'a'; 129];
+    window.prefix.fill(b'a');
+    for len in 0..=128 {
+        window.len = len;
+        assert!(window.prefix_matches(&path[..len]));
+        if len != 0 {
+            assert!(!window.prefix_matches(&path[..len - 1]));
+        }
+        for i in 0..=len {
+            path[i] = b'b';
+            assert_eq!(window.prefix_matches(&path), i == len);
+            path[i] = b'a';
+        }
+    }
 }
