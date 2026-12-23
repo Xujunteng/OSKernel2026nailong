@@ -87,8 +87,11 @@ impl FileState {
     /// sources ignored by /dev/null. No user references are needed.
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
     pub(crate) fn resident_device_fd(&self, fd: usize, len: usize, write: bool) -> bool {
-        self.open_file(fd)
-            .is_ok_and(|(_, file)| self.resident_device_allowed(&file, len, write))
+        let Ok(entry) = self.fd(fd) else {
+            return false;
+        };
+        let file = self.files[entry.slot()].as_ref().expect("open description");
+        self.resident_device_allowed(file, len, write)
     }
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]

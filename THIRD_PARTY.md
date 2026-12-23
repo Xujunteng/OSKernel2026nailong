@@ -25,6 +25,10 @@
 
 同日 B 沿用 ch5 和团队实现，扩展 RV 受限驻留窗口的 RAM 文件定位与向量读写、空设备读写、信号屏蔽和健壮锁链表登记。私有匿名零页首次写入复用现有缺页处理，批量丢弃保留页权限。使用 Codex 辅助编写代码和独立测试，沿用 GPL-3.0-only，未新增依赖或改动比赛测试程序。
 
+2026-12-22，B 在团队现有 ch5 驻留窗口和共享 VFS 上调整 RV 零设备及空设备的检查顺序，沿用原有权限、通知与跨页检查。新增独立用户态回归，使用团队已有的系统调用头文件。代码与测试由团队使用 Codex 辅助编写，沿用 GPL-3.0-only，无新增外部依赖。
+
+2026-12-23，B 使用 Codex 辅助，根据本队小读写的双架构对照，为 LA 增加已校验单页的内存设备读写路径和独立回归。复用现有的权限、通知和描述符检查，跨页及定位读写仍用原有路径。未引入外部实现或新依赖。
+
 各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
 
 额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
@@ -88,6 +92,10 @@ RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代�
 网络依赖沿用 A 的原版 vendor（byteorder、cfg-if、hash32、heapless、managed 和 stable_deref_trait）。`alloc` 特性使 Cargo 额外解析可选的 defmt 依赖。对应发布包的版本和 SHA-256 来自 `vendor/smoltcp/Cargo.lock`，包括 defmt 0.3.8、defmt-macros 0.3.7、defmt-parser 0.3.4、proc-macro-error 和 proc-macro-error-attr 1.0.4、syn 1.0.109、thiserror 和 thiserror-impl 1.0.56、version_check 0.9.4。vendor 保留源码及许可证，原包 SHA-256 与逐文件 SHA-256 保存在各包的 `.cargo-checksum.json`，评测恢复清单由 `python3 scripts/restore_judge_cargo.py --capture` 生成。
 
 RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
+
+2026-12-22，B 结合本队定长请求与响应的计数，使用 Codex 辅助改进已有的 TCP 用户缓冲区校验、用户态数据复制和 RV 陷入返回。RAM 文件页保留原有的复制粒度。LA 对少量任务使用等价位图，保留实时调度、信号和轮转策略。新增[跨页收发回归](tests/fixtures/b_stream_window.c)和[运行脚本](scripts/test-b-stream-window.sh)沿用本队 A 的静态客体头文件和本队测试环境。改动按本仓库 GPL-3.0-only 授权，未引入第三方协议栈代码或修改赛题。
+
+2026-12-23，B 用 Codex 辅助复核本机网络唤醒与多任务延迟，改进 LA 既有候选位图的多字扫描。保留同一份快照、轮转次序和唤醒判断，增加跨字回绕回归。未引用外部代码，未增加依赖。
 
 2026-12-19，B 在共享 IPv4、RV ch5 文件等待队列和 LA 阻塞调用重试路径实现本机 TCP 握手结果检查、按连接唤醒、按需收发窗口、相邻小写入合并、分段复制与端口保护。回环设备的 TCP_MAXSEG 按本仓 smoltcp 0.12.0 两端 SYN 使用的 IPv4 MTU 和首部长度推导。RV 在内核可执行区中将编译器自带的内存复制等函数集中放在独立跳板之后的页首，TCP 跨环读取直接分段写入目标缓冲。另调整 UDP 队列满时的让出行为、pselect 位图遍历和团队自测。使用 Codex 辅助编写，沿用 GPL-3.0-only，未引入新依赖，未改动 smoltcp、测试盘和判分器。
 

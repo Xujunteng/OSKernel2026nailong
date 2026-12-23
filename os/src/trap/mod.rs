@@ -228,12 +228,20 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    let shadow = resident::prepare(cx, user);
-    let resume = shadow.unwrap_or(user);
-    let socket = !retry_store
-        && matches!(query, 206 | 207)
+    let transfer = !retry_store && matches!(query, 206 | 207);
+    let socket = transfer
         && (1..=crate::config::PAGE_SIZE).contains(&cx.x[10])
         && crate::ipv4::local_burst(cx.x[10]);
+    // An isolated sendto/recvfrom needs the normal syscall path on the
+    // next trap anyway. Avoid composing a temporary root with no inline
+    // window. A blocked call may have resumed under a different owner.
+    if transfer && !socket {
+        cx.inline_sp = 0;
+        resident::leave();
+        return user;
+    }
+    let shadow = resident::prepare(cx, user);
+    let resume = shadow.unwrap_or(user);
     // A resolved store or a prior result is only a hint. Large transfers,
     // EOF and failed calls don't justify copying a root page for the next
     // ecall. The handler rechecks the actual operation and all arguments.

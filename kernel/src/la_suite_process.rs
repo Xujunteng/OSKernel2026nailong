@@ -2453,6 +2453,20 @@ pub(super) fn run(
                                     && let Some(raw_ptr) =
                                         resident_cached(ptr, len, !write, &mut inline_tlb)
                                 {
+                                    // This entire user range already passed the read/write
+                                    // check in resident_cached. Avoid walking the same page
+                                    // again for plain memory-device I/O. Keep a cached RAM
+                                    // file hot, and leave positional and split requests alone.
+                                    if off.is_none()
+                                        && !fast_fd.matches(fd)
+                                        && fs.descriptors.resident_device_fd(fd, len, write)
+                                    {
+                                        if !write {
+                                            // SAFETY: one writable, resident page, with guest stopped.
+                                            crate::vfs::fast_zero_bytes(raw_ptr, len);
+                                        }
+                                        return Some(len);
+                                    }
                                     let res = if write {
                                         fs.descriptors.fast_ram_write_raw(
                                             &mut fast_fd,

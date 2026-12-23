@@ -945,19 +945,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
             }
-            if matches!(id, 206 | 207)
-                && args[4] != 0
-                && (1..=crate::config::PAGE_SIZE).contains(&args[2])
-            {
+            if matches!(id, 206 | 207) && (1..=crate::config::PAGE_SIZE).contains(&args[2]) {
                 // SAFETY: the current root cannot change until this attempt
                 // has returned and released the file and network borrows.
                 if let Some(done) = unsafe {
-                    files.addressed_datagram(
-                        id,
-                        args,
-                        expected,
-                        socket_lookup(current_user_token()),
-                    )
+                    files.checked_socket_io(id, args, expected, socket_lookup(current_user_token()))
                 } {
                     return Ok((done, before, files.pipe_generation()));
                 }
@@ -1379,6 +1371,21 @@ fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
     sample_vfs_time_at(refresh, timer::get_time())
 }
 
+// Memory devices need no file timestamps. Check the live descriptor and
+// notification guards after preflighting the entire user range, even when
+// the VFS clock needs a refresh. A cached regular RAM fd cannot be a device.
+#[inline]
+fn resident_device(
+    files: &FileState,
+    batch: &ResidentBatch,
+    fd: usize,
+    len: usize,
+    offset: Option<i64>,
+    write: bool,
+) -> bool {
+    offset.is_none() && !batch.fd.matches(fd) && files.resident_device_fd(fd, len, write)
+}
+
 // The supervisor window has RAM only. FILES already has the active task and
 // credentials selected by prepare_resident_batch(). Fall back cleanly before
 // touching file state if the timestamp needs RTC or a buffer needs a fault.
@@ -1435,9 +1442,18 @@ fn resident_ram_rw_crosspage(
     ) {
         return None;
     }
+    let mut files = FILES.exclusive_access();
+    if resident_device(&files, batch, fd, len, offset, write) {
+        if !write {
+            for &(dst, n) in &slices[..count] {
+                // SAFETY: all slices were preflighted as writable above.
+                unsafe { super::vfs::fast_zero_bytes(dst, n) };
+            }
+        }
+        return Some((len, wrote_exec));
+    }
     let now = sample_vfs_time_at(false, now_ticks)?;
     let fsize = if write { batch.fsize_limit } else { usize::MAX };
-    let mut files = FILES.exclusive_access();
     // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
     let res = unsafe {
         files.fast_ram_vector_raw(
@@ -1454,15 +1470,6 @@ fn resident_ram_rw_crosspage(
     match res {
         Ok(Some(n)) => Some((n, wrote_exec)),
         Err(errno) => Some((errno as usize, false)),
-        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, write) => {
-            if !write {
-                for &(dst, n) in &slices[..count] {
-                    // SAFETY: all slices were preflighted as writable above.
-                    unsafe { super::vfs::fast_zero_bytes(dst, n) };
-                }
-            }
-            Some((len, wrote_exec))
-        }
         Ok(None) => None,
     }
 }
@@ -1492,8 +1499,13 @@ pub(crate) fn resident_ram_read(
             now_ticks,
         );
     };
-    let now = sample_vfs_time_at(false, now_ticks)?;
     let mut files = FILES.exclusive_access();
+    if resident_device(&files, batch, fd, len, offset, false) {
+        // SAFETY: validated writable slice, only /dev/zero reads reach here.
+        unsafe { super::vfs::fast_zero_bytes(raw_ptr, len) };
+        return Some((len, is_exec));
+    }
+    let now = sample_vfs_time_at(false, now_ticks)?;
     // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
     let res =
         unsafe { files.fast_ram_read_raw(&mut batch.fd, fd, raw_ptr, len, offset, || Some(now)) };
@@ -1501,11 +1513,6 @@ pub(crate) fn resident_ram_read(
     match res {
         Ok(Some(n)) => Some((n, is_exec)),
         Err(errno) => Some((errno as usize, false)),
-        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, false) => {
-            // SAFETY: validated writable slice, only /dev/zero reads reach here.
-            unsafe { super::vfs::fast_zero_bytes(raw_ptr, len) };
-            Some((len, is_exec))
-        }
         Ok(None)
             if offset.is_none()
                 && len <= 128
@@ -1548,8 +1555,11 @@ pub(crate) fn resident_ram_write(
             now_ticks,
         );
     };
-    let now = sample_vfs_time_at(false, now_ticks)?;
     let mut files = FILES.exclusive_access();
+    if resident_device(&files, batch, fd, len, offset, true) {
+        return Some((len, false));
+    }
+    let now = sample_vfs_time_at(false, now_ticks)?;
     // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
     let res = unsafe {
         files.fast_ram_write_raw(
@@ -1566,9 +1576,6 @@ pub(crate) fn resident_ram_write(
     match res {
         Ok(Some(n)) => Some((n, false)),
         Err(errno) => Some((errno as usize, false)),
-        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, true) => {
-            Some((len, false))
-        }
         Ok(None)
             if offset.is_none()
                 && len <= 128

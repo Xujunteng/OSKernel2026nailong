@@ -598,7 +598,7 @@ impl FileState {
         {
             return None;
         }
-        let (_, file) = self.open_file(fd).ok()?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Socket(socket) = file.object else {
             return None;
         };
@@ -608,19 +608,23 @@ impl FileState {
         // SAFETY: the caller owns the active user mappings. All views
         // below are local to this one synchronous transfer.
         let view = |p, n, w| unsafe { Window::new(p, n, w, &lookup) };
-        let payload = view(ptr, len, op == 207)?;
         if socket.kind == Kind::Stream {
             if addr != 0 {
                 return None;
             }
+            // Empty queues and backpressure return to the normal dispatcher.
+            // Validate the entire user range before the first byte, reusing
+            // the same window across a wrap. No view outlives this call.
+            let payload = core::cell::LazyCell::new(|| view(ptr, len, op == 207));
             return tcp::resident_stream(
                 socket.id,
                 op == 206,
                 len,
-                |off, dst| payload.load(off, dst),
-                |off, src| payload.store(off, src),
+                |off, dst| payload.as_ref().ok_or(EFAULT)?.load(off, dst),
+                |off, src| payload.as_ref().ok_or(EFAULT)?.store(off, src),
             );
         }
+        let payload = view(ptr, len, op == 207)?;
         if op == 206 {
             let to = if addr == 0 {
                 None
@@ -644,14 +648,14 @@ impl FileState {
         .map(|n| len.min(n))
     }
 
-    /// An addressed scalar datagram on the ordinary syscall path. Return
+    /// A small scalar send or receive on the ordinary syscall path. Return
     /// None only before attempting any network operation. A retry after a
     /// wait must repeat both the socket identity check and all translations.
     ///
     /// # Safety
     /// Same lookup and single-hart mapping lifetime as resident_socket_io.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(crate) unsafe fn addressed_datagram(
+    pub(crate) unsafe fn checked_socket_io(
         &self,
         op: usize,
         [fd, ptr, len, flags, addr, size]: [usize; 6],
@@ -660,18 +664,21 @@ impl FileState {
     ) -> Option<Result<Option<Attempt>>> {
         let allowed = MSG_DONTWAIT | if op == 206 { MSG_NOSIGNAL } else { 0 };
         if !matches!(op, 206 | 207)
-            || addr == 0
             || !(1..=super::IO_BYTES).contains(&len)
             || flags & !allowed != 0
         {
             return None;
         }
-        let (_, file) = self.open_file(fd).ok()?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Socket(socket) = file.object else {
             return None;
         };
-        if socket.kind != Kind::Datagram
-            || file.flags & O_PATH != 0
+        // Connected UDP already has its own scalar path. TCP address
+        // outputs and ancillary data use the full syscall dispatcher.
+        if matches!(
+            (socket.kind, addr),
+            (Kind::Datagram, 0) | (Kind::Stream, 1..)
+        ) || file.flags & O_PATH != 0
             || expected.is_some_and(|id| id != socket.id)
         {
             return None;
@@ -681,6 +688,30 @@ impl FileState {
         let view = |p, n, w| unsafe { Window::new(p, n, w, &lookup) };
         let payload = view(ptr, len, op == 207)?;
         let nonblocking = file.flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
+        if socket.kind == Kind::Stream {
+            let send = op == 206;
+            // The full dispatcher handles extended transfers and their
+            // prefix-on-fault rules. Never expand a configured window.
+            if len > tcp::buffer_capacity(socket.id, send).ok()? {
+                return None;
+            }
+            let result = if send {
+                let before = crate::ipv4::pressure_epoch();
+                match tcp::send(socket.id, len, |off, dst| payload.load(off, dst)) {
+                    Ok(n) if n != 0 && before != crate::ipv4::pressure_epoch() => {
+                        return Some(Ok(Some(Attempt::Yield(n))));
+                    }
+                    other => other,
+                }
+            } else {
+                tcp::recv(socket.id, len, false, |off, src| payload.store(off, src))
+            };
+            #[cfg(target_arch = "riscv64")]
+            if result == Err(-32) && flags & MSG_NOSIGNAL == 0 {
+                crate::task::disk_suite::signals::broken_pipe();
+            }
+            return Some(socket.can_wait(nonblocking, send, result));
+        }
         if op == 206 {
             let to = checked_endpoint(addr, size, view)?;
             return Some(
@@ -782,7 +813,7 @@ impl FileState {
 
     #[cfg(target_arch = "loongarch64")]
     pub(crate) fn reply_reader(&self, fd: usize, written: usize) -> Option<SocketId> {
-        let (_, file) = self.open_file(fd).ok()?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Socket(socket) = file.object else {
             return None;
         };
