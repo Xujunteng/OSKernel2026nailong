@@ -16,6 +16,7 @@ static void one(Byte *dst, int n, int value, int left, int right) {
     for (int i = 0; i < n; ++i) CHECK(p[i] == (Byte)value);
     for (int i = n; i < n + right; ++i) CHECK(p[i] == sentinel);
 }
+#ifdef __riscv
 extern void *target_copy(void *, const void *, unsigned long);
 static void copy_case(Byte *dst, const Byte *src, int n, int left, int right) {
     volatile Byte *d = dst;
@@ -53,6 +54,7 @@ static void copies(Byte *start, Byte *end) {
     CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
     SAY(ARCH " kernel copy 25920 bounds and return values passed\n");
 }
+#endif
 void _start(void) {
     long area = SYS(222, 0, 5 * PAGE, 3, 0x22, -1, 0);
     CHECK(area > 0);
@@ -74,7 +76,9 @@ void _start(void) {
         }
     }
     CHECK(total == 13500);
+#ifdef __riscv
     copies(start, end);
+#endif
     CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
     SAY(ARCH " kernel fill 13500 bounds and return values passed\n");
     quit(0);

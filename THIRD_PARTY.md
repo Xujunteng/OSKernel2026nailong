@@ -129,6 +129,8 @@ RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `soc
 
 2026-12-23，B 使用 Codex 辅助，在本队 RV64 与 LoongArch64 的 rt_sigaction 及 RV64 的 rt_sigprocmask 入口复用本次调用已检查的用户缓冲区，补充独立的重叠、权限和跨页回归。系统调用号及信号字段沿用本队原有 Linux ABI 实现，未引入外部代码。
 
+2026-12-23，B 使用 Codex 辅助，根据本队内核指令采样独立实现 LoongArch64 的标量 memset，保留工具链的复制函数。扩展本队 [内存原语回归](scripts/test-b-kernel-memory.sh) 以检查 LA 填充边界，无新增外部实现或依赖。
+
 2026-12-23，B 使用 Codex 辅助，在本队 RV64 内核的标量 memset 和 memcpy 中加入 1 KiB 对齐分块循环。沿用现有 ABI 和分组访存顺序，未引入第三方实现。
 
 LA 本机 IP 设备沿用 [smoltcp 0.12.0 的回环设备](vendor/smoltcp/src/phy/loopback.rs)及其 Device、TxToken、RxToken 接口（0BSD）。仅在原分配块有余量时将大报文起点错开一页，避免收发环与报文缓冲的地址转换缓存冲突。定位时对照本地 QEMU 9.2.1 的 [tlb_index](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/accel/tcg/cputlb.c) 及[默认缓存配置](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/include/exec/cpu-defs.h)。未移植 QEMU 代码。延续本队 GPL-3.0-only，未修改依赖、外部网卡路径、原盘或判分器。

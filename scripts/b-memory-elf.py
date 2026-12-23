@@ -15,7 +15,11 @@ entsize, count = struct.unpack_from('<HH', data, 54)
 symbols = subprocess.check_output(['nm', '-S', '--defined-only', kernel], text=True)
 with Path(asm).open('x') as out:
     print('.text', file=out)
-    for name, alias in [('memset', 'target_fill'), ('memcpy', 'target_copy')]:
+    # LA 的 memcpy 仍由工具链提供，可能跳到函数外，不能搬到测试地址。
+    targets = [('memset', 'target_fill')]
+    if arch == 'rv':
+        targets.append(('memcpy', 'target_copy'))
+    for name, alias in targets:
         [(at, size, kind, _)] = [row.split() for row in symbols.splitlines()
                                  if row.endswith(' ' + name)]
         assert kind == 'T'
