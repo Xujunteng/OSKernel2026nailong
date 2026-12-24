@@ -13,6 +13,7 @@ pub(crate) struct PathWindow {
     len: usize,
     dir: Option<Located>,
     writable: bool,
+    has_synthetic: bool,
 }
 
 impl PathWindow {
@@ -22,12 +23,14 @@ impl PathWindow {
             len: 0,
             dir: None,
             writable: false,
+            has_synthetic: false,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.dir = None;
         self.writable = false;
+        // dir 为 None 时，原目录的标记无效，重新定位后必须重算。
     }
 
     /// Snapshot the pathname before touching file state. A user buffer can
@@ -113,7 +116,7 @@ impl PathWindow {
             let name = &bytes[self.len..];
             if matches!(name, b"" | b"." | b"..")
                 || name.len() > 255
-                || files.synthetic_overlay_lookup(dir.inode, name).is_some()
+                || (self.has_synthetic && files.synthetic_overlay_lookup(dir.inode, name).is_some())
             {
                 return None;
             }
@@ -126,6 +129,9 @@ impl PathWindow {
             self.prefix.get_mut(..n)?.copy_from_slice(&bytes[..n]);
             self.len = n;
             self.clear();
+            // 本次不可抢占窗口只允许增删普通文件。目录及合成条目来源不会变化。
+            // 有潜在冲突的目录仍须逐名查询，目录切换与返回普通系统调用时失效。
+            self.has_synthetic = files.has_synthetic_children(dir.inode);
             self.dir = Some(dir);
             name
         };
@@ -144,6 +150,20 @@ impl PathWindow {
 }
 
 impl FileState {
+    // 只在确定新父目录时调用。覆盖 synthetic_overlay_lookup 的所有入口，
+    // 在目录可能包含系统文件时保留每次完整的逐名匹配。
+    #[inline(never)]
+    fn has_synthetic_children(&self, inode: u32) -> bool {
+        inode == ext4::ROOT
+            || self.modules_parent == Some(inode)
+            || self.rtc.is_some_and(|rtc| rtc.directory == inode)
+            || self
+                .runtimes
+                .iter()
+                .flatten()
+                .any(|file| file.parent == inode)
+    }
+
     fn quiet_files(&self) -> bool {
         !self.extra_mounts
             && !self.inotifies.has_watches()

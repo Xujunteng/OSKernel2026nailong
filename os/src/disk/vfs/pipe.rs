@@ -58,6 +58,23 @@ impl super::FileState {
         (!self.pipes.is_packet_mode(q)).then_some(q)
     }
 
+    // 仅允许普通阻塞匿名流。关闭或 dup3 会改变描述符表的关闭序号，
+    // 阻塞期间不能保留文件引用、用户指针或队列缓冲。
+    #[cfg(any(test, target_arch = "riscv64"))]
+    pub(crate) fn pipe_writer(&self, fd: usize) -> Option<super::PipeWriter> {
+        let queue = self.plain_pipe(fd, true)?;
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        if file.flags & super::O_NONBLOCK != 0 || !self.pipes.has_reader(queue) {
+            return None;
+        }
+        Some(super::PipeWriter {
+            table: self.table_id(),
+            closed: self.table().closed,
+            fd,
+            queue,
+        })
+    }
+
     /// Only a checked single-page buffer and a plain anonymous pipe.
     /// The caller either knows no one is parked, or returns to the scheduler
     /// to process the generation change. A miss transfers no bytes.

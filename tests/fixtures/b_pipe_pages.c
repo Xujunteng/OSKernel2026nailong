@@ -66,6 +66,39 @@ static void pages(void) {
     reap(pid);
 }
 
+// 先填满管道。写者用别名提交下一批数据，读者延后取走第一批。
+// 依次检查满队列后的整批写入、跨页偏移、字节顺序和 EOF。
+static void blocked_writer(void) {
+    int f[2];
+    PIPE(f);
+    const int alias = 23;
+    CHECK(SYS(24, f[1], alias, 0, 0, 0, 0) == alias);
+    CLOSE(f[1]);
+    for (int i = 0; i < MAX; ++i) out[i] = byte_at(i, 40);
+    CHECK(WRITE(alias, out, MAX) == MAX);
+    i64 pid = SYS(220, 17, 0, 0, 0, 0, 0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CLOSE(alias);
+        pause_ms(15);
+        for (int seq = 40; seq <= 41; ++seq) {
+            in[15] = 0x73;
+            in[MAX + 16] = 0x27;
+            CHECK(READ(f[0], in + 16, MAX) == MAX);
+            for (int i = 0; i < MAX; ++i) CHECK(in[i + 16] == byte_at(i, seq));
+            CHECK(in[15] == 0x73 && in[MAX + 16] == 0x27);
+        }
+        CHECK(READ(f[0], in, P) == 0);
+        CLOSE(f[0]);
+        quit(0);
+    }
+    CLOSE(f[0]);
+    for (int i = 0; i < MAX; ++i) out[i + 16] = byte_at(i, 41);
+    CHECK(WRITE(alias, out + 16, MAX) == MAX);
+    CLOSE(alias);
+    reap(pid);
+}
+
 static void interruption(void) {
     int f[2];
     PIPE(f);
@@ -117,6 +150,8 @@ static void protection(void) {
 void _start(void) {
     pages();
     SAY(ARCH " 15 pipe reads with guard bytes passed\n");
+    blocked_writer();
+    SAY(ARCH " pipe writer FIFO and EOF passed\n");
     interruption();
     SAY(ARCH " full-page EINTR, short prefix and EOF passed\n");
     protection();

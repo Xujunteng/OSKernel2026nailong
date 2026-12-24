@@ -44,6 +44,7 @@ for arch in "$@"; do
         if [ "$fixture" = b_pipe_pages ]; then
             grep -Fq '15 pipe reads with guard bytes passed' "$tmp/serial"
             grep -Fq 'full-page EINTR, short prefix and EOF passed' "$tmp/serial"
+            grep -Fq 'pipe writer FIFO and EOF passed' "$tmp/serial"
             grep -Fq 'pipe protection and retry passed' "$tmp/serial"
         else
             for marker in 'atomicity, nonblocking, EOF and EPIPE' 'signal and retry' \

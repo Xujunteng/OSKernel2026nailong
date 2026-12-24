@@ -152,7 +152,10 @@ impl KernelStack {
             // tasks. These S-only pages have a fixed mapping in all kernel
             // roots and never back a user page. Leave the guard unmapped.
             unsafe {
-                core::ptr::write_bytes(kernel_stack_bottom as *mut u8, 0, KERNEL_STACK_SIZE);
+                let bottom = kernel_stack_bottom as *mut u8;
+                if !crate::mm::block_zero::try_pages::<KERNEL_STACK_SIZE>(bottom) {
+                    core::ptr::write_bytes(bottom, 0, KERNEL_STACK_SIZE);
+                }
             }
             return KernelStack { slot };
         }

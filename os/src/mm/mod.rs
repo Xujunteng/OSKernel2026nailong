@@ -8,6 +8,8 @@
 //!
 //! Every task or process has a memory_set to control its virtual memory.
 mod address;
+#[cfg(feature = "disk-suite")]
+pub(crate) mod block_zero;
 mod frame_allocator;
 mod heap_allocator;
 #[cfg(feature = "disk-firstcase")]

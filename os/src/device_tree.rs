@@ -53,6 +53,11 @@ pub(crate) fn init(dtb_pa: usize, _hart_id: usize) {
                         == Some(_hart_id)
             })
         }) {
+            if let Some(extensions) = cpu.raw_property("riscv,isa-extensions")
+                && let Some(size) = cpu.raw_property("riscv,cboz-block-size")
+            {
+                crate::mm::block_zero::init(extensions.value, size.value);
+            }
             fn copy_property(destination: &mut [u8], property: Option<&[u8]>) {
                 if let Some(value) = property.and_then(|data| data.split(|&byte| byte == 0).next())
                     && value.len() <= destination.len()

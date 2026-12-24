@@ -717,6 +717,17 @@ pub(crate) struct UnixWait {
     rights_table: Option<(usize, u64)>,
 }
 
+/// 只在阻塞写尚未提交任何字节时保存。不能用它代替 POLLOUT，
+/// 小于原请求的可用容量也必须唤醒普通写入路径。
+#[cfg(any(test, target_arch = "riscv64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipeWriter {
+    table: usize,
+    closed: u64,
+    fd: usize,
+    queue: usize,
+}
+
 /// A local wait observes changes to pipe endpoints and to the calling
 /// process's descriptor numbers (including replacement via dup3).
 #[derive(Clone, Copy, Debug, PartialEq)]

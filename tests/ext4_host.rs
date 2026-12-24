@@ -4058,6 +4058,43 @@ fn resident_pipe_matches_slow_io_and_defers_blocking_signals_and_packets() {
 }
 
 #[test]
+fn pipe_writer_retry_rechecks_alias_table_flags_peer_and_close_epoch() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    macro_rules! call {
+        ($id:expr, $fd:expr, $a:expr, $b:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$fd, $a, $b, 0, 0, 0])
+        };
+    }
+    assert_eq!(call!(59, 0, 0, 0), 0);
+    assert_eq!(call!(23, 4, 0, 0), 5);
+    let saved = files.pipe_writer(4).unwrap();
+    assert_eq!(files.pipe_writer(3), None);
+    assert_ne!(files.pipe_writer(5), Some(saved));
+    assert!(files.local_io_wait(64, 4).is_none());
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_ne!(files.pipe_writer(4), Some(saved));
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    files.select_process(2).unwrap();
+    assert_eq!(files.pipe_writer(4), Some(saved));
+    assert_eq!(call!(25, 5, 4, 0o4000), 0);
+    assert_eq!(files.pipe_writer(4), None);
+    assert_eq!(call!(25, 5, 4, 0), 0);
+    // 同一管道的别名覆盖原 fd 也要作废旧快照。
+    assert_eq!(call!(24, 5, 4, 0), 4);
+    let replacement = files.pipe_writer(4).unwrap();
+    assert_ne!(replacement, saved);
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    assert_eq!(files.pipe_writer(4), None);
+    assert_eq!(call!(59, 0, 0o40000, 0), 0);
+    assert_eq!(files.pipe_writer(6), None);
+}
+
+#[test]
 fn pipe_page_transfers_validate_before_publishing_and_preserve_fallbacks() {
     const PAGE: usize = 4096;
     let mut image = sample();
@@ -13044,6 +13081,59 @@ fn memory_devices_fall_back_while_watched() {
         assert!(files.resident_device_io(3, &mut buf, false));
         assert!(files.resident_device_io(4, &mut buf, true));
         assert_eq!(buf, [0; 4]);
+    }
+}
+
+#[test]
+fn resident_parent_rechecks_synthetic_names_across_directory_changes() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let mut paths = vfs::PathWindow::new();
+    let cwd = -100isize as usize;
+    let read = [cwd, 0, 0, 0, 0, 0];
+    let create = [cwd, 0, 0o302, 0o600, 0, 0];
+    // 先用正常路径唤入根目录元数据，再交替切换普通目录和有设备的目录。
+    HostUser::store(0, b"/dev/null\0").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 256, 0, 0, 0]),
+        0
+    );
+    // 未注册设备时应照常返回 ENOENT。这里只测试名称解析，不读取设备。
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 56, read, "/dev/urandom", (1, 0)),
+        Some(-2isize as usize)
+    );
+    paths.clear();
+    f.attach_entropy(Some(|_| panic!("lookup must not read device data")));
+    for clear in [false, true] {
+        for name in ["/dev/zero", "/dev/null", "/dev/rtc0", "/dev/urandom"] {
+            if clear {
+                paths.clear();
+            }
+            for absent in ["/tmp/zero", "/tmp/rtc0", "/dev/absent"] {
+                assert_eq!(
+                    f.resident_path::<HostUser>(&mut paths, 56, read, absent, (1, 0)),
+                    Some(-2isize as usize),
+                    "{absent}"
+                );
+            }
+            // 同一目录内的普通文件未命中，不能据此推断设备也不存在。
+            for args in [read, create] {
+                assert_eq!(
+                    f.resident_path::<HostUser>(&mut paths, 56, args, name, (2, 0)),
+                    None,
+                    "{name}"
+                );
+            }
+            paths.clear();
+            HostUser::store(0, format!("{name}\0").as_bytes()).unwrap();
+            assert_eq!(f.syscall::<HostUser, _>(&mut fs, 56, create), -17);
+        }
     }
 }
 

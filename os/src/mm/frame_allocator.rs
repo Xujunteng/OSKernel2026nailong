@@ -19,6 +19,14 @@ pub struct FrameTracker {
 
 /// Zero the full page in aligned groups without a call to the generic byte fill.
 fn clear_frame(page: PhysPageNum) {
+    #[cfg(feature = "disk-suite")]
+    {
+        // SAFETY: 分配器刚取得此完整普通页，尚未发布给任何持有者。
+        if unsafe { super::block_zero::try_pages::<PAGE_SIZE>(page.get_bytes_array().as_mut_ptr()) }
+        {
+            return;
+        }
+    }
     const { assert!(PAGE_SIZE.is_multiple_of(256)) };
     for block in page.get_mut::<[[u64; 32]; PAGE_SIZE / 256]>() {
         for word in block {
