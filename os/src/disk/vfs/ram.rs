@@ -1090,6 +1090,7 @@ impl Ram {
         self.buckets[bucket] = index as u32;
     }
 
+    #[inline]
     fn unlink_at(&mut self, index: usize, bucket: usize, previous: u32) -> Result<()> {
         let next = self.nodes[index].hash_next;
         let link = if previous == NO_NODE {
@@ -1302,6 +1303,7 @@ impl Ram {
         self.find(ChildName::new(parent, name)).map(|hit| hit.entry)
     }
 
+    #[inline]
     pub(super) fn find(&self, key: ChildName<'_>) -> Option<Found> {
         let ChildName {
             parent,
@@ -2188,6 +2190,7 @@ impl Ram {
         self.detach_inner(found.entry, Some(found))
     }
 
+    #[inline]
     fn detach_inner(&mut self, entry: Entry, found: Option<Found>) -> Result<()> {
         let Entry(index) = entry;
         let inode = if index < SLOTS {
@@ -2261,6 +2264,7 @@ impl Ram {
             .is_ok_and(|node| node.mode & 0xf000 == 0x4000)
     }
 
+    #[inline]
     pub(super) fn collect(&mut self, inode: u32) -> Option<u32> {
         let index = self.index(inode).ok()?;
         let node = &mut self.nodes[index];
@@ -2283,8 +2287,11 @@ impl Ram {
         for page in &node.pages {
             self.pool.free(page.slot);
         }
-        *node = Node::EMPTY;
-        node.generation = next_gen;
+        // 回收时只保留槽位代数。一次构造空槽，避免先写零代数再覆盖。
+        *node = Node {
+            generation: next_gen,
+            ..Node::EMPTY
+        };
         self.first_free = self.first_free.min(index);
         self.adjust_parent_counts(parent, -1, 0);
         if index + 1 == self.node_end {
