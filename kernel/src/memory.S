@@ -52,3 +52,114 @@ memset:
 .Lfill_done:
     jr $ra
     .size memset, .-memset
+
+# memcpy(a0=dst, a1=src, a2=len)。仅用于不重叠的普通内存，保留返回值 a0。
+# a3 为移动的目标指针，只使用调用者保存的寄存器，范围外的字节既不读也不写。
+    .section .text.memcpy,"ax",@progbits
+    .p2align 4
+    .globl memcpy
+    .type memcpy, @function
+memcpy:
+    beqz $a2, .Lcopy_done
+    move $a3, $a0
+    li.w $t4, 8
+    bltu $a2, $t4, .Lcopy_bytes
+    andi $a4, $a3, 7
+    beqz $a4, .Lcopy_check
+.Lcopy_head:
+    ld.bu $t0, $a1, 0
+    st.b $t0, $a3, 0
+    addi.d $a1, $a1, 1
+    addi.d $a3, $a3, 1
+    addi.d $a2, $a2, -1
+    andi $a4, $a3, 7
+    bnez $a4, .Lcopy_head
+    bltu $a2, $t4, .Lcopy_bytes
+.Lcopy_check:
+    andi $a4, $a1, 7
+    bnez $a4, .Lcopy_skew
+    li.w $a5, 128
+    bltu $a2, $a5, .Lcopy_short
+    or $a4, $a1, $a3
+    andi $a4, $a4, 15
+    bnez $a4, .Lcopy_short
+    # 入口启用了 LSX。只在两个地址都自然对齐时复制完整块。
+    # vr0..vr7 为调用者保存寄存器，用户态现场在进入 Rust 前已保存。
+.Lcopy_long:
+    .irp n,0,1,2,3,4,5,6,7
+    vld $vr\n, $a1, 16 * \n
+    .endr
+    .irp n,0,1,2,3,4,5,6,7
+    vst $vr\n, $a3, 16 * \n
+    .endr
+    addi.d $a1, $a1, 128
+    addi.d $a3, $a3, 128
+    addi.d $a2, $a2, -128
+    bgeu $a2, $a5, .Lcopy_long
+    beqz $a2, .Lcopy_done
+.Lcopy_short:
+    li.w $a5, 32
+    bltu $a2, $a5, .Lcopy_words
+.Lcopy_four:
+    .irp n,0,1,2,3
+    ld.d $t\n, $a1, 8 * \n
+    .endr
+    .irp n,0,1,2,3
+    st.d $t\n, $a3, 8 * \n
+    .endr
+    addi.d $a1, $a1, 32
+    addi.d $a3, $a3, 32
+    addi.d $a2, $a2, -32
+    bgeu $a2, $a5, .Lcopy_four
+    beqz $a2, .Lcopy_done
+.Lcopy_words:
+    bltu $a2, $t4, .Lcopy_bytes
+.Lcopy_word:
+    ld.d $t0, $a1, 0
+    st.d $t0, $a3, 0
+    addi.d $a1, $a1, 8
+    addi.d $a3, $a3, 8
+    addi.d $a2, $a2, -8
+    bgeu $a2, $t4, .Lcopy_word
+    beqz $a2, .Lcopy_done
+.Lcopy_bytes:
+    ld.bu $t0, $a1, 0
+    st.b $t0, $a3, 0
+    addi.d $a1, $a1, 1
+    addi.d $a3, $a3, 1
+    addi.d $a2, $a2, -1
+    bnez $a2, .Lcopy_bytes
+.Lcopy_done:
+    jr $ra
+.Lcopy_skew:
+    # 先完整复制八个字节，使源向下对齐后的首次读取仍在合法范围内。
+    li.w $t4, 24
+    bltu $a2, $t4, .Lcopy_bytes
+    .irp n,0,1,2,3,4,5,6,7
+    ld.bu $t0, $a1, \n
+    st.b $t0, $a3, \n
+    .endr
+    addi.d $a1, $a1, 8
+    addi.d $a3, $a3, 8
+    addi.d $a2, $a2, -8
+    sub.d $a1, $a1, $a4
+    slli.d $a5, $a4, 3
+    li.w $a6, 64
+    sub.d $a6, $a6, $a5
+    li.w $t4, 16
+    ld.d $t0, $a1, 0
+.Lcopy_merge:
+    # 只在剩余区间至少有 16 字节时加载下一字，小端拼接后写对齐的目标。
+    ld.d $t1, $a1, 8
+    srl.d $t2, $t0, $a5
+    sll.d $t3, $t1, $a6
+    or $t2, $t2, $t3
+    st.d $t2, $a3, 0
+    move $t0, $t1
+    addi.d $a1, $a1, 8
+    addi.d $a3, $a3, 8
+    addi.d $a2, $a2, -8
+    bgeu $a2, $t4, .Lcopy_merge
+    add.d $a1, $a1, $a4
+    b .Lcopy_bytes
+    .size memcpy, .-memcpy
