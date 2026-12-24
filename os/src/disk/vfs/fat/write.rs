@@ -273,6 +273,8 @@ impl Volume {
         Ok(())
     }
 
+    // 目录项给出的首簇与文件内的逻辑簇序号属于两套坐标。每前进一步都要
+    // 沿 FAT 链取后继，不能把逻辑序号直接加到物理簇号上。
     fn cluster_at(self, disk: &mut impl ReadAt, mut cluster: u32, index: u64) -> Result<u32> {
         if index >= u64::from(self.count) {
             return Err(EIO);
@@ -627,6 +629,8 @@ impl Mount {
         Ok(keys[need - 1])
     }
 
+    // 空文件可没有首簇。非空链最多经过全卷的簇数，超过上界说明链有异常，
+    // 不能继续把已经处理过的簇当作新的可回收空间。
     fn free_chain(&mut self, disk: &mut impl ReadAt, volume: Volume, head: u32) -> Result<()> {
         if head == 0 {
             return Ok(());

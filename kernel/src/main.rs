@@ -204,6 +204,8 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
         // 此时仍能直接访问启动时传入的物理地址，须在启用分页前读完设备树中的启动信息。
+        // la-suite 在启动阶段利用传入的设备树初始化随机种子和用户映像池。
+        // 追踪首个用户程序的内存来源时，从这里继续到 init_image_pool。
         #[cfg(feature = "la-suite")]
         // SAFETY: direct physical addressing is still active. QEMU reserves
         // the 1 MiB below the kernel exclusively for its boot device tree.

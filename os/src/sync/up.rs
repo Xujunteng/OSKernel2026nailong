@@ -15,6 +15,8 @@ pub struct UPSafeCell<T> {
     inner: RefCell<T>,
 }
 
+// SAFETY: 这里依赖构造者保证单核运行和访问不重入。RefCell 只检查借用，
+// 不提供跨核互斥，也不会自动关闭中断。
 unsafe impl<T> Sync for UPSafeCell<T> {}
 
 impl<T> UPSafeCell<T> {

@@ -56,6 +56,8 @@ impl RtWindow {
             && wake < stop.min(boundary)
     }
 
+    /// 同时返回当前调度阶段和下次需要重新判断的时刻。计算时把尚未结束的
+    /// 运行区间计入预算，避免每次查询都从上一次记账点重新获得一段时间。
     pub fn phase(&self, now: u64) -> (RtPhase, u64) {
         let elapsed = self.since.map_or(0, |start| now.saturating_sub(start));
         let left = self.budget.saturating_sub(self.used + elapsed);

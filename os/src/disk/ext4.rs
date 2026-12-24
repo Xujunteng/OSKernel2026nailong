@@ -304,6 +304,8 @@ impl MappedFile {
         .read_data(&self.inode, offset, out)
     }
 
+    // 文件末尾可以不足一页。只把实际读到的前缀视为文件内容，其余部分显式
+    // 清零，保证页映射与分段 read 使用同一文件终点。
     pub(crate) fn read_page(
         &self,
         disk: &mut impl ReadAt,
@@ -804,6 +806,8 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         Ok(BLOCK - 12)
     }
 
+    // 这里的 offset 是目录文件内的字节位置。目录记录可变长，跳过一个名字
+    // 仍要按盘面记录长度推进，不能用已经返回的文件个数推算重读位置。
     fn walk_directory(
         &mut self,
         inode: &Inode,

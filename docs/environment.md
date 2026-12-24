@@ -26,7 +26,9 @@ Ubuntu 24.04 可安装 `gcc-13-loongarch64-linux-gnu` 并设置 `export LA_JITTE
 
 ## 根构建接口
 
-make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
+默认 `make all` 生成两份正式比赛内核。`make build` 和 `make build-la` 单独使用时是开发入口。`make check` 和 `make validate` 会替换根目录同名 ELF，准备提交时请在干净检出中按[正式构建步骤](../README.md)重新生成并记录摘要。
+
+os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
 
 正常配置为`FEATURES= CH5_INIT_APP=forkexec`。完整教学套件用`make smoke-ch5-tests`，交互shell用`make run CH5_INIT_APP=initproc`；交互不自动关机，不能拿它跑默认15秒冒烟。验证/演示显式固定入口和SMOKE_PROFILE；Make默认选择使用版本化赋值，环境export不会静默改默认，命令行CH5_INIT_APP仍可选交互。validate固定默认入口，故障结束后重建并实际核对两边正常启动/哈希，才写restored=true；断电/SIGKILL不能保证finally执行。
 
@@ -34,19 +36,39 @@ make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/us
 
 Dockerfile使用[Canonical官方ECR](https://gallery.ecr.aws/ubuntu/ubuntu)的Ubuntu24.04固定摘要：`sha256:c7961894220d8080d1cfe3e885299049fe90eed4715f78ff9a9a784e5d800359`。Rust/QEMU/OpenSBI/GDB固定，基础库/宿主gcc按Ubuntu安全更新，不宣称整镜像位级一致。镜像提供过程宏所需的 gcc/libc6-dev 和编译 LA 抖动采集器的交叉 GCC。另实测QEMU默认固件banner是OpenSBI1.3，虽然已安装1.7包；Docker现用SBI环境变量显式指定1.7的generic/fw_dynamic.bin，最终版本以串口banner核对。此前1.3的通过记录只作额外兼容证据，不与最终固定环境混称。
 
+### 从指定提交导出正式内核
+
+以下命令从 Git 对象读取源码，不包含工作区改动。请在仓库根目录使用 Bash。构建镜像时允许下载工具，容器执行正式编译时关闭网络。容器中的工作目录是 `/work`，只挂载新的输出目录，避免宿主开发内核遮住镜像中的内容。
+
 ```bash
-git archive HEAD -o /tmp/nailong-ch5-context.tar
-docker build --build-arg SOURCE_REV="$(git rev-parse HEAD)" -t nailong-ch5 - < /tmp/nailong-ch5-context.tar
-docker run --rm --network=none nailong-ch5 make validate
+set -euo pipefail
+rev=$(git rev-parse HEAD)
+image="nailong-build:${rev:0:12}"
+out=$(mktemp -d /tmp/nailong-elf.XXXXXXXX)
+git archive "$rev" | docker build --build-arg SOURCE_REV="$rev" -t "$image" -
+docker run --rm --network=none --mount "type=bind,src=$out,dst=/out" \
+  "$image" sh -ec '
+    rustc -Vv
+    make -j2 official-rv official-la NAILONG_BUILD_PROFILE=official
+    cp kernel-rv kernel-la /out/
+  '
+printf '%s\n' "$rev" > "$out/COMMIT"
+(cd "$out" && sha256sum kernel-rv kernel-la > SHA256SUMS && sha256sum -c SHA256SUMS)
+printf 'ELF directory: %s\n' "$out"
 ```
 
-镜像构建需网络，验收容器不需要网络、宿主挂载或额外设备。源码导出无.git、.tools和target，以源码指纹及镜像revision标签识别；vendor提供全部依赖，空registry缓存仍应离线构建。
+产物位于独立临时目录，需长期保存时请将整个目录归档。对照实际日志核实两个目标与特性，`COMMIT` 仅记录源码版本。若还需要开发故障矩阵，在同一 Bash 会话另起临时容器执行 `docker run --rm --network=none "$image" make validate`，不要把它的产物当作本次正式内核。
+
+镜像构建需网络，开发验收容器不需要网络、宿主挂载或额外设备。源码导出无.git、.tools和target，以源码指纹及镜像revision标签识别；vendor提供全部依赖，空registry缓存仍应离线构建。
 
 本机DockerHub镜像代理此前返回insufficient_scope，故采用Canonical官方ECR，未修改daemon配置或权限。已有localhost代理用于Rust下载时可仅在构建附加：
 
 ```bash
-docker build --network=host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --build-arg ALL_PROXY \
-  --build-arg SOURCE_REV="$(git rev-parse HEAD)" -t nailong-ch5 - < /tmp/nailong-ch5-context.tar
+set -euo pipefail
+rev=$(git rev-parse HEAD)
+git archive "$rev" | docker build --network=host \
+  --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --build-arg ALL_PROXY \
+  --build-arg SOURCE_REV="$rev" -t "nailong-build:${rev:0:12}" -
 ```
 
 代理值不写文件/镜像ENV，正常网络无需这些附加选项；测试仍--network=none。实际容器结果以本次PR/导出报告为准，不沿用旧ch1镜像成绩。

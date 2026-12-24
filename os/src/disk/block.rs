@@ -98,6 +98,8 @@ impl<D: ReadAt> ReadAt for Volume<D> {
             .read_at(self.info.first_sector * SECTOR_BYTES + offset, bytes)
     }
 
+    // 先在分区相对坐标下检查扇区号，最后才加设备起点。
+    // 只读比赛盘和辅助卷共用这个入口，能读取设备并不代表允许写入。
     fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), Error> {
         if !self.can_write() {
             return Err(Error::Io);

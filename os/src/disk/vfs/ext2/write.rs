@@ -207,6 +207,8 @@ impl Mount {
         Ok(remaining.min(sb.blocks_per_group))
     }
 
+    // 超级块给出全卷剩余量，分组位图才决定具体可分配的块。
+    // 从位图下标换算盘面位置时还要考虑组起点，不能把组内编号直接用作扇区号。
     pub(super) fn alloc_block(
         &mut self,
         disk: &mut impl ReadAt,
@@ -613,6 +615,8 @@ impl Mount {
         Ok(false)
     }
 
+    // 保留块数向上取整，因为新文件末尾可能仍引用一块的前缀。
+    // 块指针按文件系统块计数，inode 占用量则按扇区计数，释放时要换算单位。
     pub(super) fn truncate_inode_blocks(
         &mut self,
         disk: &mut impl ReadAt,
@@ -946,6 +950,8 @@ impl Mount {
         Ok(())
     }
 
+    // 先写出可写卷的超级块变化，再请求块设备冲刷。只把数据交给设备
+    // 不能说明最后一轮块分配统计也已经提交。
     pub(crate) fn sync(&self, disk: &mut impl ReadAt, now: Option<i64>) -> Result<()> {
         if self.writable && disk.can_write() {
             self.flush_superblock(disk, now)?;

@@ -72,6 +72,8 @@ fn futex_deadline(request: usize, op: u32, hz: u64) -> Result<clock::Deadline, i
 }
 
 impl Tasks<'_> {
+    // 向量等待按命中键在原数组中的下标返回。唤醒计数按任务计算，
+    // 同一任务即使含有重复键也只能恢复一次。重排队只改变后续等待的位置。
     fn wake_futex(
         &mut self,
         key: FutexKey,
@@ -336,6 +338,8 @@ impl Tasks<'_> {
         Some(())
     }
 
+    // 先取走退出线程登记的链表头，避免重复执行退出清理。链表属于用户空间，
+    // 每个后继地址都要单独读取，前一节点可读不能证明余下链表也可读。
     fn robust_exit(&mut self, slot: usize) -> Option<()> {
         let head = core::mem::take(&mut self.slots[slot].robust);
         if head == 0 {

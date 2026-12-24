@@ -543,6 +543,8 @@ impl VmLayout {
                 return high;
             }
         }
+        // 先给区间元数据预留容量，再请求架构后端建立映射。后端返回成功后
+        // 才标记已占用的页并更新搜索起点，失败不能凭空占掉一个地址区间。
         if let Err(error) = self.ensure_metadata(start + count) {
             return error;
         }
@@ -575,6 +577,8 @@ impl VmLayout {
         address as isize
     }
 
+    /// 改变保护属性时，软件区间表与架构页表必须描述同一结果。
+    /// 预留区先生成候选布局，后端成功后才发布。失败时旧布局仍用于后续查询。
     /// Change access on whole pages while retaining their reservation and sharing.
     /// The backend must keep backing and contents intact and reject any request
     /// exceeding the file mapping's original access before changing any leaf.

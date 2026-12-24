@@ -1,6 +1,6 @@
 # 成员 A 的验证记录
 
-[返回平台设计报告](a-platform-design.md) · 复现命令见附录 A。
+[返回总报告第三章](design.md#platform) · 复现命令见附录 A。
 
 对应 GitHub `8057545c` 与 GitLab `658f313e` 共有文件树 `97413485768c242576efa9bd334742660ef2df4b`。2026-12-22 的联调为合并前等内容检出，对照的是 1,809 个版本化文件的内容。合并后在 12 月 23 日复核 Git 树、镜像和内核摘要，另跑宿主测试。以下只保留指定日志原行，行号按原始串口记录计。
 
@@ -341,3 +341,37 @@ test tests::calibrates_on_a_real_edge_across_both_counter_wraps ... ok
 
 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 ```
+
+## 复算总报告表 6-4
+
+以下脚本直接读取本文的原始行号与线程值。在仓库根目录执行，无需 Rust 或测试盘。四组顺序与总报告相同。每组必须恰好包含线程 0 至 7，且每个线程都有正样本。任意一行缺失都会中止，避免把不完整的平均值用于比较。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+text = Path("docs/a-platform-evidence.md").read_text(encoding="utf-8")
+row = re.compile(r"^\s*(\d+)\s+T:\s*(\d+).*?C:\s*(\d+).*?Max:\s*(\d+)\s*$")
+data = [tuple(map(int, m.groups())) for line in text.splitlines()
+        if (m := row.match(line))]
+for name, start in [("RV64 musl", 4661), ("RV64 glibc", 4716),
+                    ("LA64 musl", 4448), ("LA64 glibc", 5302)]:
+    group = sorted(r for r in data if start <= r[0] < start + 8)
+    if [(r[0], r[1]) for r in group] != [(start + i, i) for i in range(8)]:
+        raise SystemExit(f"{name}: incomplete thread set")
+    if min(r[2] for r in group) <= 0:
+        raise SystemExit(f"{name}: empty sample")
+    peaks = [r[3] for r in group]
+    print(name, sum(r[2] for r in group), f"{sum(peaks)/8:.3f}", max(peaks))
+PY
+```
+
+| 组别 | C 合计 | 线程 Max 均值（µs） | 全组最高 Max（µs） |
+| --- | ---: | ---: | ---: |
+| RV64 musl | 3648 | 497.875 | 665 |
+| RV64 glibc | 3648 | 489.750 | 665 |
+| LA64 musl | 3648 | 1356.750 | 1866 |
+| LA64 glibc | 3646 | 791.250 | 1089 |
+
+这里复算的是保存的日志，不能据此判断新提交的调度表现。线程周期并不相同，样本合计也不是平均值的分母。

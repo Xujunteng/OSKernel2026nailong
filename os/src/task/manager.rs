@@ -57,6 +57,8 @@ impl SleepDeadline {
     /// A clock step can move an existing wait in either direction.
     #[cfg(feature = "disk-suite")]
     pub(super) fn refresh(&mut self, now: usize) {
+        // 保留原始墙钟目标，以本次计数器读数为起点重新换算剩余时间。
+        // 直接给旧截止值累加偏移会让重复校时产生累积误差。
         if let Some(target) = self.wall_ns {
             let left = target.remaining(timer::realtime_ns(), crate::linux_realtime::tai);
             let ns = crate::linux_realtime::counter_delay(left);
@@ -180,6 +182,8 @@ impl TaskManager {
         }
     }
 
+    // 队列中存在高优先级任务并不保证本轮一定派发它。选择还受到实时预算
+    // 阶段约束，保留普通任务的运行机会才能让依赖它们的唤醒条件继续推进。
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
         let now = timer::get_time();

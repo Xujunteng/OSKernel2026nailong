@@ -127,6 +127,8 @@ impl ImageMapping {
         Ok(mapping)
     }
 
+    // 把程序和解释器的装载段归入同一映像。先核对合计段数，
+    // 再加各自的装载偏移并按页取整，不能直接用文件偏移代替用户虚拟地址。
     fn append(&mut self, layout: &linux_elf::Image, bias: usize) -> Result<(), &'static str> {
         if self.count + layout.count > MAX_IMAGE_SEGMENTS {
             return Err("too many combined LoongArch load segments");
@@ -249,6 +251,7 @@ impl<'a> Program<'a> {
         };
         let loader = if let Some(name) = interp {
             let bytes = read_interpreter(name)?;
+            // 在主程序和预留区确定之后再约束解释器的位置，防止两份映像选中重叠的地址范围。
             let minimum = layout.stack_bottom.max(VM_BASE + VM_BYTES);
             let ld = linux_elf::parse_interpreter_for(bytes, abi, minimum).map_err(|_| -80isize)?; // ELIBBAD
             Some(Object {
@@ -343,6 +346,8 @@ impl<'a> Program<'a> {
         Ok((self, start))
     }
 
+    // 段的用户虚拟地址决定程序看到的位置，offset 决定映像缓冲中的位置。
+    // 即使两个装载段在缓冲中紧邻，也不能把它们之间的虚拟空洞当作可访问页。
     /// # Safety
     /// The mapping must be the one just prepared for this program. The
     /// caller exclusively owns mapping.used_bytes() writable bytes at dst,

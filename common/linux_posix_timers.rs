@@ -259,6 +259,8 @@ impl Timers {
             })
             .min()
     }
+    // 每个定时器按创建时选定的时钟检查到期。已有待处理通知时不再重复投递，
+    // 错过的周期由原截止时刻计算，避免把调度延迟叠加到下一次到期时间。
     pub fn poll(&mut self, index: usize, now: impl Fn(Clock) -> Option<u64>) -> Option<Notice> {
         let t = self.entries.get_mut(index)?;
         let due = t.deadline?;

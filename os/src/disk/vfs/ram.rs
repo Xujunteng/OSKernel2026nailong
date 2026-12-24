@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded, volatile workspace for newly created files and directories.
+//!
+//! 读写要区分三个编号。文件偏移决定逻辑页号，`Node.pages` 中的下标定位
+//! 稀疏索引项，`PageEntry.slot` 才能索引页池。空洞不占用数据槽。
+//! 目录项、映射和页固定分别计数。排查删除后的可见性可从 `detach_inner`
+//! 追到 `release_mapping`，排查物理页复用则从 `pin` 与 `retire` 入手。
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
 use alloc::vec::Vec;
@@ -336,6 +341,8 @@ impl PagePool {
         self.backing.release(index);
     }
 
+    // 文件已经放弃这个槽，映射却可能仍指向原物理页。先将有引用的页标为
+    // Retired，等最后一个 pin 释放后才能把同一地址分配给别的文件。
     fn retire(&mut self, slot: u32) {
         let owner = &mut self.slots[slot as usize];
         if owner.pins == 0 {
@@ -456,6 +463,8 @@ struct Alias {
     location: Dentry,
 }
 
+// 一个逻辑块可以已有存储但尚未初始化。检查已分配空间时要计入它，
+// 向用户返回内容时却不能把未初始化的旧字节当成文件数据。
 struct PageEntry {
     logical: usize,
     slot: u32,
@@ -633,6 +642,8 @@ impl Node {
             .map(|index| self.pages[index].slot)
     }
 
+    // 顺序扫描时，命中就把提示移向下一项。读到空洞时保留插入点，
+    // 因为下一逻辑页的首个候选恰好仍是这一项，跳过它会漏读已有数据。
     fn page_with_hint(&self, logical: usize, hint: &mut usize) -> Option<u32> {
         match self.page_index_hint(logical, *hint) {
             Ok(index) => {
@@ -646,6 +657,8 @@ impl Node {
         }
     }
 
+    // 先给稀疏索引预留容量，再取物理页。调换顺序就需要在扩容失败时
+    // 额外归还刚取得的页槽并撤销相应的内存计费。
     fn ensure_page(&mut self, pool: &mut PagePool, logical: usize, clear: bool) -> Result<usize> {
         match self.page_index(logical) {
             Ok(index) => Ok(index),
@@ -667,6 +680,8 @@ impl Node {
 
     // Writes through a mapping can touch the padding after EOF. Zero the part
     // of that padding about to become visible before publishing the new size.
+    // 扩展文件可能让旧 EOF 到新写入起点之间的内容首次可见。整页空洞
+    // 可以在读取时合成零，但旧尾页中未被本次写入覆盖的部分必须单独处理。
     fn zero_growth_gap(&self, pool: &PagePool, end: usize) {
         let within = self.size % BLOCK;
         if within == 0 || end <= self.size {
@@ -733,7 +748,12 @@ pub(crate) struct RamStorage(RefCell<Ram>);
 unsafe impl Sync for RamStorage {}
 
 impl RamStorage {
-    /// The caller must serialize every access to this workspace.
+    /// Bind this workspace to its dedicated page pool.
+    ///
+    /// # Safety
+    /// Serialize all access, including shared borrows. The kernel uses a single hart
+    /// and host tests hold the workspace mutex. `RefCell` alone cannot synchronize
+    /// concurrent callers of this `Sync` wrapper.
     pub(crate) const unsafe fn new(pool: &'static mut FilePages) -> Self {
         Self(RefCell::new(Ram::new(pool)))
     }
@@ -1107,6 +1127,8 @@ impl Ram {
         Ok(())
     }
 
+    // 冲突链按原父目录与名称定位。重命名或移动节点时必须先用旧键摘链，
+    // 修改位置后才能按新键插入，否则删除操作会查找错误的桶。
     fn index_remove(&mut self, index: usize) {
         let loc = &self.nodes[index].location;
         let bucket = dentry_bucket(loc.parent, loc.name());
@@ -1968,6 +1990,8 @@ impl Ram {
         }
     }
 
+    // 硬链接新增一个可独立删除的名字。别名仍指向同一个 inode，
+    // 文件大小、数据页和链接数随节点共享，不随目录项复制。
     pub(super) fn link(
         &mut self,
         inode: u32,
@@ -2190,6 +2214,8 @@ impl Ram {
         self.detach_inner(found.entry, Some(found))
     }
 
+    // 普通目录项占用节点位置，额外硬链接位于别名表。先确定两者共同指向的
+    // inode，再撤下指定名字。这里只减少链接数，打开文件和映射仍可能存活。
     #[inline]
     fn detach_inner(&mut self, entry: Entry, found: Option<Found>) -> Result<()> {
         let Entry(index) = entry;
@@ -2300,6 +2326,8 @@ impl Ram {
         Some(parent)
     }
 
+    // 只收缩扫描范围。内部空位留给以后复用，压紧节点会改变已有 inode
+    // 对应的下标，使打开对象与目录索引指向错误的文件。
     fn trim_nodes(&mut self) {
         while self.node_end != 0 && !self.nodes[self.node_end - 1].live {
             self.node_end -= 1;
@@ -2699,6 +2727,12 @@ impl Ram {
         }
     }
 
+    // 空洞也要消耗目标缓冲区的长度。每次按页尾和剩余请求中较小者推进，
+    // 这样跨越空洞后，下一页的字节仍落在原来的文件相对位置。
+    /// # Safety
+    /// The caller must bound the file range by EOF and supply `len` writable bytes
+    /// outside the page pool. The loop advances through holes as well as data pages,
+    /// so the destination must cover the entire request.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[cold]
     #[inline(never)]
@@ -2873,6 +2907,10 @@ impl Ram {
         Ok(insert_idx)
     }
 
+    /// # Safety
+    /// Check the offset and length before entry. Keep `len` initialized source bytes
+    /// readable outside the pool even if a later allocation fails. A short write
+    /// commits only the prefix already copied.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[cold]
     #[inline(never)]
@@ -2888,6 +2926,8 @@ impl Ram {
         now: Option<(i64, u32)>,
     ) -> Result<usize> {
         let mut mount_used: Option<usize> = None;
+        // 首次分配就超限时报告空间不足。已经写入部分数据时要保留成功前缀，
+        // 调用方依据返回字节数推进文件位置，不能把整次操作当成没有发生。
         let mut done = 0;
         let mut gapped = offset <= self.nodes[index].size;
         let mut hint = offset >> 12;
@@ -3034,6 +3074,8 @@ impl Ram {
             self.pool.edit(slot, |page| {
                 // SAFETY: `src..src+len` is validated readable and disjoint from `page`.
                 unsafe { fast_copy_bytes(src, page.as_mut_ptr().add(within), len) };
+                // 新页可能来自回收池。只有整块覆盖才能忽略旧内容，局部覆盖时还要
+                // 清除写入区间两侧的字节，避免后续扩展文件时读到前一个所有者的数据。
                 if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
                     if within != 0 {
                         // SAFETY: `within <= BLOCK`, inside `page`.
@@ -3198,6 +3240,8 @@ impl Ram {
                 unsafe { fast_zero_bytes(page.as_mut_ptr().add(end), BLOCK - end) };
             });
         }
+        // 文件大小和时间戳依据实际完成量更新。请求长度可能跨越多个用户片段，
+        // 分配中途停止时不能把尚未复制的部分一起计入文件。
         if total != 0 {
             let node = &mut self.nodes[index];
             node.size = node.size.max(base_off + total);
@@ -3714,6 +3758,8 @@ impl Ram {
         ) {
             let pages = start / BLOCK..end.div_ceil(BLOCK);
             let node = &self.nodes[index];
+            // 区间按页向外取整，但配额只收取缺少的页。利用有序索引计算已有页数，
+            // 否则重复预分配同一段也会耗尽挂载额度。
             let begin = node
                 .pages
                 .partition_point(|page| page.logical < pages.start);
@@ -3794,6 +3840,8 @@ impl Ram {
                             invalidation = Some((node.mapping_id, first_full * BLOCK));
                         }
                     }
+                    // 逻辑预留与实际占用的页分开计数。打洞只退还完整覆盖的预留页，
+                    // 退还数量还受该节点剩余预留量限制。
                     let punched_logical = (last_full - first_full).min(node.logical_reserved_pages);
                     if punched_logical != 0 {
                         node.logical_reserved_pages -= punched_logical;
@@ -3948,6 +3996,8 @@ impl Ram {
         Ok(invalidation)
     }
 
+    // 页固定保护返回地址的有效期，文件映射计数保护节点的生命周期。
+    // 一次映射可以按需触及多个页，不能用其中一个计数替代另一个。
     fn pin(&mut self, inode: u32, slot: u32) -> FilePage {
         let index = slot as usize;
         let count = &mut self.pool.slots[index].pins;
@@ -3967,6 +4017,8 @@ impl Ram {
         self.get(inode).expect("live mapped inode").size as u64
     }
 
+    // 可写映射建立后，用户态写入可以绕过常规 write 路径。登记写权限时
+    // 先使旧的后备缓存失效，避免另一条读路径继续命中早先的内容。
     #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn retain_mapping(&mut self, inode: u32, may_write: bool) -> Result<u64> {
         let index = self.index(inode)?;
@@ -3983,6 +4035,8 @@ impl Ram {
         Ok(node.mapping_id)
     }
 
+    // 返回 true 只表示当前映射身份的最后一个引用已释放。后续能否回收
+    // 还要核对目录链接和打开引用，旧身份的释放请求不能减少新节点的计数。
     #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn release_mapping(&mut self, inode: u32, identity: u64, may_write: bool) -> bool {
         let index = self.index(inode).expect("mapped inode");
@@ -4025,6 +4079,8 @@ impl Ram {
         Ok(self.pin(inode, slot))
     }
 
+    // 相同 inode 与偏移命中后直接增加 pin。未命中时先填充整块缓冲区，
+    // 读取失败立即归还页槽，成功后才把键放入有序缓存供下一次查询。
     pub(super) fn map_disk(
         &mut self,
         inode: u32,
@@ -4227,6 +4283,9 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
         let mut d = dst.cast::<u64>();
         // Equal alignment is already established. Group loads together
         // to avoid switching between two translations on every word.
+        /// # Safety
+        /// `s` and `d` must be aligned, disjoint ranges of eight `u64` words each,
+        /// initialized at the source and exclusively writable at the destination.
         #[inline(always)]
         unsafe fn copy_64(s: *const u64, d: *mut u64) {
             // SAFETY: only called on aligned, disjoint 64-byte blocks.
@@ -4249,6 +4308,9 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
                 d.add(7).write_volatile(w7);
             }
         }
+        /// # Safety
+        /// Reserve 32 aligned words on each side, with initialized input and exclusive
+        /// output. The complete ranges must be disjoint across all four subcopies.
         #[inline(always)]
         unsafe fn copy_256(s: *const u64, d: *mut u64) {
             // SAFETY: each of the four aligned pairs is inside this block.

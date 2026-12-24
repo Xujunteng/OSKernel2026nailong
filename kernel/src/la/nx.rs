@@ -281,6 +281,10 @@ pub(super) unsafe fn handle(
     true
 }
 
+/// # Safety
+/// `ptr` must point at the translated first byte of this access in `space`, with
+/// the requested permission. Keep that page pinned while checking a possible
+/// second page. The decoder must restrict the transfer to at most eight bytes.
 #[inline]
 unsafe fn scalar(
     space: &AddressSpace<'_>,
@@ -361,6 +365,10 @@ fn pointer_address(insn: u32, regs: &[usize; 32]) -> usize {
 // A conditional branch can skip SC or lead to it. Save the first resolved
 // branch as a fallback. Only commit instructions past it on a matching SC.
 // Never speculate a memory effect or carry a reservation back to PLV3.
+/// # Safety
+/// Run with the faulting task stopped and its mappings stable. `ptr` must be the
+/// readable translation of `ctx.badv` for the decoded LL width, with physical
+/// alignment matching the virtual offset. Do not interleave non-atomic accesses.
 unsafe fn linked(
     space: &AddressSpace<'_>,
     ctx: &mut Context,

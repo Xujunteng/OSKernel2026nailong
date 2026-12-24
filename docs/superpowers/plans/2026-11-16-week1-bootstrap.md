@@ -47,7 +47,7 @@ Files: scripts/smoke.py、scripts/qemu.sh、tests/test_smoke.py、Makefile。
 
 ## Task 3: 交付与复现
 
-Files: README.md、docs/environment.md、docs/research.md、docs/week1.md、docs/ai-usage.md、Dockerfile、.gitignore。
+Files: README.md、docs/environment.md、docs/research.md、docs/week1.md、[AI 使用记录（现汇入设计报告）](../../design.md#ai-tools)、Dockerfile、.gitignore。
 
 - [x] 记录本届原始资料、两个获奖作品代码阅读结果、版本与职责边界。
 - [x] `make clean && make check`；独立干净源码导出后再次 smoke。

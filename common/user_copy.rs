@@ -62,6 +62,8 @@ pub(crate) unsafe fn page_stream(
     let mut pages = [core::ptr::null_mut(); 17];
     let first = PAGE - address % PAGE;
     let mut at = address;
+    // 先解析全部片段，再构造复制回调。末页解析失败时还没有搬运任何一块，
+    // 调用方可以从头选择其他传输方式。
     for slot in &mut pages {
         let n = (PAGE - at % PAGE).min(end - at);
         *slot = resolve(at, n)?;
@@ -81,6 +83,8 @@ pub(crate) unsafe fn page_stream(
         };
         // Only the first resolution starts at the exact user pointer.
         // Every following page pointer starts at its aligned base.
+        // index 按传输块计数。若用户地址不对齐，每块都横跨两张用户页，
+        // 第一段长度始终为 first，后一段从下一页的页首开始。
         let start = if index == 0 {
             pages[0]
         } else {

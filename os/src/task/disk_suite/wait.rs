@@ -89,6 +89,7 @@ fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
         drop(state);
         let pid = child.getpid();
         let times = super::usage::process_usage(&RUN.exclusive_access(), child).0;
+        // wait4 请求状态字时先写回，失败则保留事件供父进程重试。后面的资源用量写回顺序不同。
         if let Output::WaitStatus(address) = request.output
             && address != 0
         {

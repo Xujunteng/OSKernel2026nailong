@@ -2,6 +2,11 @@
 //! Single-hart disk-suite processes and threads. Switching address spaces maps
 //! the target's resident image and stack. Threads in a group share that
 //! backing and save their GPR/FPU contexts independently.
+//!
+//! 读本文件时先区分任务槽、线程组首领与地址空间。`slot` 定位寄存器和等待原因，
+//! `group` 定位组级资源，首领的 `vm` 决定应安装的映射。共享内存不等于共享寄存器。
+//! `run` 外层负责选取可运行任务和处理阻塞，内层只处理能在当前地址空间完成的请求。
+//! 判断一次重试是否正确，先看用户 PC 是否已经推进，再看页翻译和文件提示是否仍有效。
 use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Pending, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
@@ -85,6 +90,8 @@ fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
 // been checked for the same translation in the current batch.
 type InlineTlb = [(usize, *mut u8, u8); 8];
 
+// 单页提示只适用于本次访问范围。地址位于同一页只解决了边界问题，
+// 用户读权限与写权限仍需分别匹配，尤其是首次写入只读零页时。
 #[inline]
 fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> Option<*mut u8> {
     let offset = ptr & (PAGE_SIZE - 1);
@@ -123,6 +130,8 @@ fn resident_cached_fill(
     Some(raw_ptr)
 }
 
+// 将连续的用户虚拟区间拆成驻留片段。虚拟地址相邻不保证后备页相邻，
+// 片段数组耗尽或有页未驻留时，调用方应放弃本次收集，不能先提交已经找到的前缀。
 fn push_resident_slices(
     mut base: usize,
     mut rem: usize,
@@ -150,6 +159,8 @@ fn push_resident_slices(
     true
 }
 
+// 偏移提示保存的是打开描述中的字段地址。它只在对应槽仍归该文件时有效，
+// 恢复另一份寄存器现场或复用槽位前要同时撤销编号和指针。
 #[inline]
 fn sync_la_seek_hint(
     files: &mut crate::vfs::FileState,
@@ -164,6 +175,10 @@ fn sync_la_seek_hint(
     }
 }
 
+/// # Safety
+/// Keep the trapped address space active and its cached translations valid until
+/// the last slice is consumed. `write` means file output, so only a file read
+/// requires writable user pages. The file cache must belong to `files`.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +238,10 @@ unsafe fn inline_rw_slow(
     Some(len)
 }
 
+/// # Safety
+/// Use the stopped caller’s register frame, file table and translation cache as a
+/// single snapshot. Neither descriptor slots nor mapped pages may be recycled
+/// between reading the iovec array and consuming the last validated slice.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn inline_iov(
@@ -350,6 +369,10 @@ fn inline_stat(
     }
 }
 
+/// # Safety
+/// Keep the calling task stopped and use its current mappings and descriptor cache.
+/// `group` selects the leader’s action table. A private update requires exclusive
+/// access to that table for the entire copy and commit.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -495,6 +518,8 @@ fn trace_process(event: core::fmt::Arguments<'_>) {
     }
 }
 
+// 调度状态也记录恢复方式。到期、收到信号和资源就绪都可能让任务重新参与
+// 调度，但只有完成请求后才能写回结果并越过系统调用指令。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Free,
@@ -536,6 +561,8 @@ impl State {
     }
 }
 
+// 等待细节随任务保存。即使两个线程共享地址空间，它们也可能分别在等待
+// 管道和套接字。重试所需的端点身份与进度不能从线程组首领推断。
 struct Task {
     // Owned only while blocked on multiple keys. A child never inherits a wait.
     futex_vector: Option<alloc::boxed::Box<[threads::FutexKey]>>,
@@ -651,6 +678,8 @@ impl Task {
         }
     }
 
+    // 在这条完成路径上，写回结果并跳过 syscall 指令。阻塞重试要保留原 PC 和参数，
+    // 成功替换映像时则由新 ELF 入口决定下一条指令。
     fn complete_syscall(&mut self, value: isize) {
         self.wait_pgid = None;
         self.context.pc += 4;
@@ -775,6 +804,8 @@ static mut SPARE_TABLES: [[Table; TABLE_COUNT]; STANDBY] =
     [const { [const { Table::EMPTY }; TABLE_COUNT] }; STANDBY];
 
 // A slot names a physical table bank. Keep its translation tag, sparse
+// 各页表的存储位置保持不动，active 和 slots 记录当前用途。交换索引只改变
+// 哪棵根表可供使用，地址空间的归属和软件视图仍需在 switch 中一起更新。
 // leaves and dirty bitmap together, moving only indices on a switch.
 // STANDBY denotes the primary bank supplied by the caller.
 struct RootBanks<'a> {
@@ -1087,6 +1118,8 @@ impl<'a> Tasks<'a> {
         }
     }
 
+    // 先根据线程组确定目标 vm，再决定能否复用页表。即使 vm 不变，活动任务、
+    // 凭据、调度队列和首次运行的 TID 写回仍须随线程切换。
     fn switch(
         &mut self,
         slot: usize,
@@ -1109,6 +1142,8 @@ impl<'a> Tasks<'a> {
                     self.evict = (cursor + 1) % STANDBY;
                     cursor
                 });
+                // 交换后 bank 持有的是换出的根。只有旧映射仍可恢复时才登记旧 vm，
+                // 否则下一次返回必须重建，不能凭槽中还留有页表就判为命中。
                 roots.exchange(bank);
                 self.parked[bank] = keep.then_some(old);
             }
@@ -1222,6 +1257,8 @@ impl<'a> Tasks<'a> {
         self.rt_window.running(now, realtime);
     }
 
+    // 先给带致命信号的可运行任务处理退出的机会。返回的队列与截止时间一起
+    // 描述这次派发，调用方不能只取槽号再套用上一任务的时间片。
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
         // A higher-priority thread must not prevent its group from being
         // terminated. Fatal signals also bypass the class window.
@@ -1341,6 +1378,8 @@ impl<'a> Tasks<'a> {
     // A wake check already examines every sleeper. Keep the earliest
     // remaining deadline from this pass, after refreshing wall-clock waits.
     // Recompute on every pass; no cached state survives a user dispatch.
+    // 一次扫描同时处理已经满足的条件和仍在未来的截止时刻。刚唤醒一个任务
+    // 并不意味着可以忽略其他等待者的定时器，后者仍会限制下一轮的运行时间。
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
         let mut sleep = None;
         let mut woke = self.expire_alarms(now);
@@ -1498,6 +1537,8 @@ impl<'a> Tasks<'a> {
         true
     }
 
+    // 没有就绪项时还要区分可由定时器推进的等待和没有唤醒来源的等待。
+    // 无论重试多少次，都沿用同一个用例上限，不能每轮重新获得完整预算。
     fn next_runnable(
         &mut self,
         case_limit: u64,
@@ -1736,6 +1777,8 @@ impl<'a> Tasks<'a> {
         if pid >= crate::vfs::PROC_PID_MAX {
             return Err(-11);
         }
+        // 资源共享按各个 clone 标志分别判断。组首领 PID、发起调用的 TID 和
+        // 目标地址空间可能不同，文件表与工作目录也不能仅凭是否同线程组决定。
         let group = self.slots[self.active].group;
         let parent = self.slots[group].id.pid;
         let parent_tid = self.slots[self.active].id.pid;
@@ -1803,8 +1846,8 @@ impl<'a> Tasks<'a> {
             Ok(())
         };
         if let Err(error) = prepare() {
-            // The child is not yet runnable. Drop its reference even if it
-            // shares the caller's table and restore the caller's selection.
+            // 走到这里时子任务登记可能已经建立。按创建时取得的资源回退，
+            // 不要释放父子仍在共用的映像，最后恢复父线程对应的文件视图。
             if thread {
                 fs.exit_task(pid);
             } else {
@@ -1893,6 +1936,8 @@ impl<'a> Tasks<'a> {
         }
         self.quiet.forget_ordinary(child);
         self.slots[child] = task;
+        // 进程和线程使用不同的候选区间。完成子任务初始化后再扩展扫描边界，
+        // 让下一轮调度能找到新槽而不必每次遍历整个容量。
         if thread {
             self.thread_start = self.thread_start.min(child);
             self.thread_end = self.thread_end.max(child + 1);
@@ -2165,6 +2210,8 @@ pub(super) fn run(
         return Stop::Fault;
     };
     let budget = (u128::from(hz) * fs.user_timeout_ms as u128).div_ceil(1000);
+    // 整组预算以本次运行的起点计算。后续创建子任务、唤醒或重新派发时
+    // 只缩短下一次进入用户态的期限，不能重置用例的绝对截止时间。
     let case_limit = constant_clock::ticks().saturating_add(budget.min(u64::MAX.into()) as u64);
     // SAFETY: only one case can own the boot hart and run PLV3 at a time.
     let (actions, process_cpu) = unsafe {
@@ -2242,6 +2289,8 @@ pub(super) fn run(
             tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
             continue;
         }
+        // 一次用户态运行可能先被睡眠到期、调度轮转或整组限时打断。
+        // 逐项收紧上界，避免较晚算出的时间片掩盖已登记的更早唤醒。
         let mut deadline = tasks
             .next_deadline(sleep)
             .unwrap_or(case_limit)
@@ -2278,6 +2327,8 @@ pub(super) fn run(
         let limits = tasks.current_limits();
         UserMemory::set_file_limits(limits.nofile.soft, limits.fsize.soft);
         let stack_limit = limits.stack.soft;
+        // 读者被唤醒后可能同时收到信号。先消费上次留下的重试提示，只有就绪且
+        // 线程和进程组均无待处理信号时，才考虑继续原来的驻留读。
         let retry_read = core::mem::take(&mut tasks.slots[active].retry_pipe_read)
             && tasks.slots[active].state == State::Ready
             && tasks.slots[active].signals.pending.mask == 0
@@ -2388,10 +2439,10 @@ pub(super) fn run(
         if let Some(delay) = cpu_delay {
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
-        // Batch-scoped 8-entry software TLB and 1-slot regular RAM fd cache;
-        // no VM/fd/mount syscall may run here. A first-access fault can
-        // replace a cached read-only zero page. Invalidate both permissions
-        // before the next inline syscall consults the cache.
+        // 每批最多缓存八项软件翻译和一个普通 RAM 文件。驻留 open/close 也可能
+        // 复用描述符槽，因此下方会在修改表项之前同时撤销文件提示与偏移指针。
+        // 首次写入还可能把只读零页替换为私有页。即使虚拟地址未变，也要同时
+        // 丢弃旧的读写翻译，不能只给原指针追加写权限。
         const NO_TRANSLATIONS: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
         let mut inline_tlb = NO_TRANSLATIONS;
         let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
@@ -2595,6 +2646,8 @@ pub(super) fn run(
             };
         let trapped_at = constant_clock::ticks();
         tasks.turns.entered(active, tasks.rt_window.end);
+        // 一次 resume 可能在内层处理多次短请求。用记录的用户态计数拆出系统时间，
+        // 否则内层处理文件与信号的时间也会全部记到用户程序名下。
         let user = task.context.last_user_ticks();
         // Setting up and restoring the trap context used the same hart in PLV0.
         let system = trapped_at.wrapping_sub(entered_at).saturating_sub(user);
@@ -2605,6 +2658,8 @@ pub(super) fn run(
         let task = &mut tasks.slots[active];
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
+        // 事件类型决定如何使用这份寄存器现场。定时器与可恢复的缺页都可能在
+        // 普通指令处发生，不能仅凭寄存器里的调用号把它当成一次新系统调用。
         if event.is_timer() {
             // A previous task may have left an earlier one-shot running.
             // CPU time is already charged. Recheck sleepers, signals and
@@ -3077,6 +3132,8 @@ pub(super) fn run(
                 }
                 214 | 215 | 222 | 226..=229 | 233 => {
                     let result = suite_vm::syscall(id, args, space, fs);
+                    // 共享文件的打洞会改变其他地址空间下一次应读到的内容。即使当前任务
+                    // 没有命中那些映射，恢复休眠任务时也不能直接沿用之前保存的页表。
                     if id == 233 && args[2] as i32 == 9 {
                         // MADV_REMOVE can affect aliases in parked address spaces.
                         tasks.parked.fill(None);
@@ -3123,6 +3180,8 @@ pub(super) fn run(
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
+                    // exec 只给调用者安装新映像。还有任务共用原地址空间时必须先找空槽，
+                    // 否则装载新程序会覆盖其他任务仍在运行的代码和栈。
                     let vm = if tasks.other_vm_user(active) {
                         match tasks.vacant_vm(active) {
                             Ok(slot) => slot,
@@ -3267,6 +3326,8 @@ pub(super) fn run(
                         let mut result = fs
                             .descriptors
                             .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
+                        // procfs 首次查询发现快照过期时，先发布任务再用原参数重试。
+                        // 只有更新后的结果才能用于判定本次请求是否真的需要阻塞。
                         if fs.descriptors.take_needs_proc_retry() {
                             tasks.publish_tasks(fs.descriptors, hz);
                             fs.descriptors.mark_proc_fresh();
@@ -3414,6 +3475,8 @@ pub(super) fn run(
     // Release every remaining descriptor and mapping before the next case
     // can reuse this batch's shared RAM workspace.
     tasks.dispatch_timer.cancel();
+    // 根进程先退出时仍可能有子任务存活。这里再检查整组期限，区分到达上限
+    // 和任务间已无法推进的等待，避免只凭根进程退出码判定整组成功。
     let reached_limit = constant_clock::ticks() >= case_limit;
     for task in tasks.slots.iter() {
         if task.state.is_live() {

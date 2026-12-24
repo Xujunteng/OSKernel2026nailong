@@ -78,6 +78,8 @@ impl Deadline {
         self.ticks <= now
     }
 
+    /// 绝对墙钟等待保留原始时刻，调时后需要重新投影到计数器。
+    /// 短暂读不到 RTC 时仅安排下一次检查，不能据此宣布睡眠已满。
     pub(super) fn refresh(&mut self, now: u64, hz: u64) {
         if self.wall_ns.is_some() {
             if let Some(wall) = rtc::unix_nanoseconds() {
