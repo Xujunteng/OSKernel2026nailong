@@ -4268,6 +4268,11 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
     if len == 0 {
         return;
     }
+    if cfg!(all(target_arch = "loongarch64", target_os = "none")) {
+        // SAFETY: 通过上层检查的常规内存，直接复用 LA 的非重叠复制实现。
+        unsafe { src.copy_to_nonoverlapping(dst, len) };
+        return;
+    }
     if len >= 16 && (src as usize & 7) == (dst as usize & 7) {
         let head = (8 - (dst as usize & 7)) & 7;
         for _ in 0..head {
@@ -4432,6 +4437,11 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
 #[inline(never)]
 pub(crate) unsafe fn fast_zero_bytes(mut dst: *mut u8, mut len: usize) {
     if len == 0 {
+        return;
+    }
+    if cfg!(all(target_arch = "loongarch64", target_os = "none")) {
+        // SAFETY: 只清空已核对边界的常规内存，LA 复用同一套填充实现。
+        unsafe { dst.write_bytes(0, len) };
         return;
     }
     if len >= 16 {

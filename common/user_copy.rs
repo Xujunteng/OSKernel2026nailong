@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Scalar copies between validated user pages and kernel RAM.
+//! Copies between validated user pages and kernel RAM.
 //! Page walkers own permission checks, COW and lifetime management.
 
 /// # Safety
@@ -7,6 +7,11 @@
 /// stable throughout the operation. Never use for device registers.
 #[inline]
 pub(crate) unsafe fn copy(src: *const u8, dst: *mut u8, len: usize) {
+    if cfg!(all(target_arch = "loongarch64", target_os = "none")) {
+        // SAFETY: LA 的通用 memcpy 同时处理对齐大块、任意错位和页尾。
+        unsafe { src.copy_to_nonoverlapping(dst, len) };
+        return;
+    }
     let mut off = 0;
     if len >= 128 && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
         // Handle partial pages too. A page-aligned pipe and a page+16
