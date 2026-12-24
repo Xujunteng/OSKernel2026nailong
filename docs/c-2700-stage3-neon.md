@@ -2,7 +2,7 @@
 
 开发分支：`feat/c-neon-fs-stage3`
 基线：`origin/feat/c-2700-stage2`（`f88cab3`，包含阶段一至二十九成果）
-独立工作树：`/home/xjt/OSKernel2026nailong-neon`
+独立工作树：`$HOME/OSKernel2026nailong-neon`
 
 说明：本记录仅记录 C 第三阶段（阶段三十至三十六）的独立内核开发与最小必要验证，不代表全队集成验收或正式比赛成绩。
 
