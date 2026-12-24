@@ -117,6 +117,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
                 |name, key| read_interpreter(name, scratch, &mut interpreter, key),
             )
         })?;
+        // 到这里新映像与栈已就绪。先完成可能失败的文件表准备，再停止同组线程并替换旧映像。
         let files = disk::prepare_exec_files()?;
         {
             let mut run = RUN.exclusive_access();

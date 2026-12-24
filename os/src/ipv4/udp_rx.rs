@@ -134,6 +134,7 @@ impl Queue {
         storage: &mut Payloads,
     ) -> bool {
         let charge = allocation(data.capacity());
+        // 零长度报文也占一个队列槽。包数、接收字节数和全局存储预算都必须满足。
         if self.packets.len() >= MAX_PACKETS
             || self.bytes + data.len() > limit
             || storage.queued + charge > MAX_STORAGE

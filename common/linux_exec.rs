@@ -252,6 +252,7 @@ impl ExecInput {
         } else {
             (CWD, [args[0], args[1], args[2]])
         };
+        // 路径、参数和环境都指向旧地址空间。先按字节保存字符串，后续换页表时只使用内核副本。
         let mut strings = 0;
         self.argc = 0;
         self.envc = 0;
@@ -277,6 +278,7 @@ impl ExecInput {
                 if addr == 0 {
                     break;
                 }
+                // 两组向量共用条数上限。越界时报告 E2BIG，截断会让新程序收到一组不完整的参数。
                 if strings == MAX_STRINGS {
                     return Err(E2BIG);
                 }

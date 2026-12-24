@@ -122,6 +122,7 @@ fn calibrate(
     mut read: impl FnMut(usize) -> u32,
 ) -> Option<u32> {
     let hz = frequency.filter(|&hz| hz != 0)?;
+    // 用 RDTIME 控制轮询间隔，最多等待两秒。UTC 和亚秒相位仍取自 LS7A 的日历与计数器。
     let timeout = hz.checked_mul(2)?;
     // Poll about every 10 us, less than one LS7A counter tick (30.5 us).
     let spacing = hz.div_ceil(100_000);
@@ -149,6 +150,7 @@ fn calibrate(
             }
             // An immediate edge may precede the first counter tick. Require
             // evidence of progress before advertising subsecond precision.
+            // 日历可能先跨秒而计数尚未推进。继续等下一次边沿，超时则沿用整秒回退。
             previous = calendar;
         }
     }
