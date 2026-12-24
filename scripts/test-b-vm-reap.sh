@@ -58,7 +58,7 @@ probe() {
     tr -d '\r' < "$dir/log" > "$dir/serial"
     cat "$dir/serial"
     grep -Fxq "$label worker outlived leader" "$dir/serial"
-    for check in 'heap guard' 'leader exit' 'concurrent workers' 'delayed wait' 'guarded stacks' 'sparse fork' 'cgroup accounting'; do
+    for check in 'heap guard' 'leader exit' 'concurrent workers' 'delayed wait' 'guarded stacks' 'sparse fork' 'cgroup accounting' 'file mapping lifetime'; do
         grep -Fxq "$label $check passed" "$dir/serial"
     done
     if [ "$arch" = la ]; then
@@ -66,7 +66,6 @@ probe() {
         grep -Fxq 'LA parked truncate passed' "$dir/serial"
         grep -Fxq 'LA high anonymous mapping passed' "$dir/serial"
     else
-        grep -Fxq 'RV file mapping lifetime passed' "$dir/serial"
         grep -Fxq 'RV file buffers passed' "$dir/serial"
         grep -Fxq 'RV thread state passed' "$dir/serial"
         grep -Fxq 'RV private stores passed' "$dir/serial"
