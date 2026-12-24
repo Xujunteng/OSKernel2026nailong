@@ -2,11 +2,19 @@
 
 **最后的奶龙队**　2026 年全国大学生计算机系统能力大赛 · [操作系统设计赛中西部与华南区域赛](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK) · OS 内核实现赛道
 
-[设计与分析（Word）](docs/OSKernel2026-Design-and-Analysis.docx) · [在线阅读](docs/design.md) · [验证与成绩](docs/design.md#results) · [开发记录](CHANGELOG.md) · [技术文档索引](docs/README.md) · [来源与许可](THIRD_PARTY.md)
+[设计与分析（Word）](docs/OSKernel2026-Design-and-Analysis.docx) · [在线阅读](docs/design.md) · [验证与成绩](docs/design.md#results) · [AI 使用与核验](docs/design.md#ai-tools) · [演示记录](docs/b-user-evidence.md) · [开发记录](CHANGELOG.md) · [技术文档索引](docs/README.md) · [来源与许可](THIRD_PARTY.md)
 
 我们用 Rust 为 RISC-V 64 和 LoongArch 64 构建两个独立内核。两端各自管理页表、陷入现场和计时器，共用 ELF 校验、文件系统和部分 Linux 接口逻辑。正式配置从比赛盘根目录、`/musl` 和 `/glibc` 发现 `*_testcode.sh`，依次运行各组脚本，记录退出或超时后关机。
 
 **12 月 24 日希冀评测，团队总分 2754.1138。** 本轮对应 [GitHub e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) 和 [赛事 GitLab 96f90188](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/96f90188742b5d6d69cd756f2d43d25dc1f91f03)。[后续主线](CHANGELOG.md)已调整内存与磁盘路径，成绩仅适用于该轮送测源码。
+
+## 版本与验证范围
+
+| 版本 | 用途 | 可复核的结论 |
+| --- | --- | --- |
+| [8057545c](https://github.com/Xujunteng/OSKernel2026nailong/tree/8057545c0fd03976a8bea736114dab5a93b81887) | 历史盘与原录像 | 两端各执行 24 个脚本。独立演示使用不同的 16 MiB 盘，仅覆盖动态 musl 与回环网络。 |
+| [e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) | 12 月 24 日正式评测 | 团队核对的源码与赛事 GitLab `96f90188` 一致。平台启动参数为 `shift=1`。 |
+| [4e480d20](https://github.com/Xujunteng/OSKernel2026nailong/tree/4e480d203e455994ef8112fdb009ee239e063c4c) | 送测后改动 | #149 至 #151 涉及页表、映射与预读。[定向复查](docs/design.md#storage-tests)与整机成绩分开记录。 |
 
 ## 阅读路线
 
@@ -49,17 +57,23 @@
 | 同版 LTP、UnixBench 整组 | 超时 | 超时 | 超时 | 超时 |
 | [独立演示 4e480d20](docs/b-user-evidence.md)，动态程序与网络 | 10 个事件 | 未测 | 10 个事件 | 未测 |
 
-TCONF 表示用例运行条件不满足。历史盘两端各有 20/24 个脚本退出 0，脚本状态不能代表每个子断言。演示仅验证指定的事件序列，未覆盖所有 libc 组合或外部网络。
+TCONF 表示用例运行条件不满足。历史盘两端各有 20/24 个脚本退出 0，脚本状态不能代表每个子断言。独立演示记录了 `membarrier` 未实现、`MSG_WAITALL` 返回 `EOPNOTSUPP`，并验证后续普通读取仍能取回原数据。演示未覆盖 glibc 或外部网络。
 
 ## Ubuntu 快速复现
 
 ### 准备工具
 
-建议使用 Ubuntu 24.04。需要 Git、Make、Python 3、rustup、宿主 C 链接器及开发头文件、GNU binutils。首次下载工具需要网络。构建使用仓库内的离线依赖。运行内核还需要 QEMU、OpenSBI，专项磁盘与交叉编译测试需要额外工具，详见[环境说明](docs/environment.md)。
+建议使用 Ubuntu 24.04 x86_64。两种构建方式任选一种。
+
+- **容器构建**　按[环境说明](docs/environment.md)从干净的 Git 提交制作镜像，然后在断网容器内生成并导出两份正式 ELF。工具版本见 [Dockerfile](Dockerfile)。
+- **本机编译**　准备 Git、Make、Python 3、rustup、binutils、patch、宿主 GCC 与开发头文件。正式构建还需要 RV64 交叉 GCC 和 glibc 开发头，以及 LA64 交叉 GCC。Ubuntu 对应的包为 `gcc-riscv64-linux-gnu`、`libc6-dev-riscv64-cross` 和 `gcc-13-loongarch64-linux-gnu`。首次安装工具需要网络。依赖源码随仓库提供。
+
+下列步骤使用本机环境。运行内核还需 QEMU 和 RV64 的 OpenSBI。
 
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
+export LA_JITTER_CC=loongarch64-linux-gnu-gcc-13
 rustup toolchain install nightly-2025-05-20 --profile minimal \
   --component rustfmt,clippy \
   --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
@@ -83,6 +97,11 @@ sha256sum kernel-rv kernel-la
 核对 `kernel-rv` 的 Machine 为 RISC-V，`kernel-la` 为 LoongArch。构建日志中两端均应启用 `official,ltp-job-groups`，LA64 还应包含 `la-nx-refill`。比赛盘启动参数、计时模式和串口判据见[附录 A](docs/design.md#reproduce)。若要对照 12 月 24 日的成绩，使用上方指定的送测提交。
 
 > **开发验收会覆盖同名内核。** `make check`、`make smoke`、`make validate` 等会写入根目录。建议在另一份检出中执行。如果复用了工作目录，交付前重新生成正式内核并记录摘要。仅看文件名和 ELF 架构无法区分构建配置。
+
+### 不启动内核也能复查哪些结果
+
+- 在[平台验证记录](docs/a-platform-evidence.md)末尾运行 Python 片段，可以从保存的 32 条线程输出复算表 6-4。四组各有 8 个线程产生样本，不代表每次唤醒的延迟都相同。
+- 用[总报告附录 A](docs/design.md#reproduce)的宿主测试检查等待、预算、地址空间和时钟边界。用[附录 B](docs/design.md#storage-tests)的合成数据检查稀疏文件、共享偏移与截断。原盘启动、设备和整机成绩仍需各自的运行证据。
 
 ### 开发环境自检
 
@@ -118,6 +137,7 @@ RV64 教学配置应能看到 `[boot] ready`、用户输出、父进程回收子
 | `make apps` | 构建全部原版ch5教学用户ELF到target，源码不被生成文件覆盖 |
 | `make build` / `make build-la` | 分别构建RV ch5 / LA 开发配置，保留单架构入口 |
 | `make smoke-la-platform` | 用独立 LA ELF 实测 PLV3 陷入、返回及无盘关机。附 `LA_IMAGE=/path/sdcard-la.img` 时再检查只读 VirtIO PCI 接盘 |
+| `make smoke-disk SD_IMAGE=/path/sdcard-rv.img` | 在固定历史盘上核对 RV64 的只读设备与文件读取 |
 | `make smoke-la-disk LA_IMAGE=/path/sdcard-la.img` | 用独立 LA ELF 读取 LBA 2 和三个 EXT4 文件，与宿主 `debugfs` 只读导出逐字节对照 |
 | `make build-disk-kernels` | 在 `build/disk-kernels/` 构建 RV、LA 双题内核 ELF |
 | `make smoke-disk-kernels SD_IMAGE=… LA_IMAGE=… TIMEOUT=30` | 直接启动 `build/disk-kernels/` 中的两个交付 ELF，验收盘内双题和关机 |

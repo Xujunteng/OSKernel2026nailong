@@ -11,6 +11,20 @@
 | 删除文件、共享页和挂载回收的边界 | [第五章](design.md#storage) · [附录 B](design.md#storage-tests) |
 | 工具参与范围、来源和分工 | [第七章](design.md#ai-tools) · [第八章](design.md#sources) · [第三方来源](../THIRD_PARTY.md) |
 
+## 从现象追到实现与断言
+
+以下源码与测试链接固定到 `4408d353`，便于对照总报告。右栏列出核验入口，测试结果以对应版本的运行记录为准。宿主测试的编译方法见[附录 B](design.md#storage-tests)。
+
+| 复核问题 | 关键入口与阅读顺序 | 怎样检查 |
+| --- | --- | --- |
+| 关闭一个描述符为什么不应重置另一端的偏移 | 先看 [dup](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs.rs#L2424) 怎样复用打开文件，再看 [close](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs.rs#L2248) 和 [release_reference](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs.rs#L2286) 何时减少引用。 | [共享偏移与独立标志](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L1230) |
+| RAM 文件短写后能否从头重试 | [populate_fast_ram_fd](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs.rs#L5723) 确认适用范围。[fast_ram_write_raw](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs.rs#L5849) 区分回退和完成量，[write_raw_fast_multi](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/ram.rs#L2886) 处理跨页时的空间不足。 | [稀疏写入与空间耗尽](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L3375) |
+| 文件名消失后，映射为什么还能读 | 对照 [detach](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/ram.rs#L2188) 和 [release_mapping](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/ram.rs#L3993)。解除目录关系、释放页引用和截断文件是三件事。 | [截断、缓存失效与删除](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L14339) |
+| 首次写入时如何保留下层文件 | 看 [overlay_copy_up_file](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/overlay.rs#L771) 何时复用上层节点，再对照复制失败的处理。 | [上层空间不足的断言](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L7772) |
+| 卸载为什么需要多轮处理 | [detach_mount](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/mount.rs#L2193) 解除挂载关系。[reap_detached](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/os/src/disk/vfs/mount.rs#L2265) 跳过仍忙的实例，成功回收一个后重新计算候选。 | [挂载生命周期](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L10082) |
+| LA64 怎样处理用户态读写 | 从 [run](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la_suite_process.rs#L2164) 的进程选择与时限进入，分别跟踪 [inline_rw_slow](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la_suite_process.rs#L174) 和 [inline_iov](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la_suite_process.rs#L236) 的用户页检查。 | [来宾映射回归](../scripts/test-b-vm-reap.sh)与 [向量读写的共享偏移](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/tests/ext4_host.rs#L1520) |
+| 怎样区分特权状态测试与装载测试 | [verify_user](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la/probe.rs#L76) 检查用户态往返，[verify_preemption](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la/probe.rs#L140) 检查抢占。 | [动态解释器入口与辅助向量](https://github.com/Xujunteng/OSKernel2026nailong/blob/4408d35331f4d9b405a66dc466a0554ac1b9560b/kernel/src/la_user_elf_tests.rs#L174) 核对映像布局。 |
+
 ## 构建、依赖与联调
 
 - [背景讨论与第一周范围对齐](background-alignment.md)
