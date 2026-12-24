@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Kernel views for mounts, managed memory, live tasks and sysctls.
+//!
+//! 这里同时使用 PID、进程槽和合成 inode。PID 是用户看到的编号，槽号用于查找
+//! 当前快照，代次用于拒绝已经复用的槽。解析链接时还需回到活动文件表，
+//! 目录枚举时看到的名字本身不能保证对象到读取时仍然存在。
 use super::{
     EISDIR, ENAMETOOLONG, ENOENT, FIRST_INODE, MAX_FDS, MAX_FILE_TABLES, MAX_PATH, Metadata,
     O_CLOEXEC, O_PATH, Object, PROC_PID_MAX, Result, ext4, fat, rtc, runtime,
@@ -867,6 +871,8 @@ impl Processes {
             .exe
     }
 
+    // 同一个 /proc/self 由不同进程读取时应得到各自的目标。这里使用本次
+    // 访问者的 PID，不能在枚举目录时就将结果固定为当时的调用者。
     pub(super) fn self_target(
         &self,
         inode: u32,
@@ -895,6 +901,8 @@ impl Processes {
 
     // Avoid copying two full identities (including the name buffers)
     // for every unused task on each open for write and dentry release.
+    // 主程序和动态解释器都能让底层对象保持存活。检查挂载、目录项和执行
+    // 写入冲突时共用这一遍历，防止只考虑主程序而提前回收解释器。
     fn live_objects(&self) -> impl Iterator<Item = &ExecIdentity> {
         self.images[..self.image_end]
             .iter()
@@ -1034,6 +1042,8 @@ impl Processes {
         })
     }
 
+    // 合成文件也遵循普通文件的偏移语义。用户可能用多个小缓冲区连续读取，
+    // 输出从本次 offset 继续，不能在每次 read 时都从字段首字节开始。
     pub(super) fn read(
         &self,
         inode: u32,
@@ -1548,6 +1558,8 @@ fn copy_target(src: &[u8], output: &mut [u8]) -> Result<usize> {
     Ok(src.len())
 }
 
+// 删除标记只用于展示，不能拼回真实路径参与查找。根目录自带分隔符，
+// 计算所需空间和实际输出必须使用相同的补斜杠条件。
 pub(super) fn format_path_maybe_deleted(
     base: &[u8],
     name: Option<&[u8]>,
@@ -1646,6 +1658,8 @@ impl FileState {
         self.proc.has_pid(pid) || self.process_table_for_pid(pid).is_some()
     }
 
+    // 槽号和代次共同标识枚举时的进程。先排除退出与槽位复用，再按当前
+    // 首领文件表解析 fd，否则同号描述符可能已经属于下一批进程。
     pub(super) fn resolve_proc_fd_slot(
         &self,
         table: usize,
@@ -2345,6 +2359,8 @@ impl FileState {
         stat.rt_priority = rt_priority;
     }
 
+    // 读取 maps 涉及另一进程的地址布局。PID 能被枚举只说明目标存在，
+    // 是否允许观察映射还要按当前进程与目标的关系和凭据分别判断。
     /// Consult the published target snapshot, not the thread reading procfs.
     #[allow(dead_code)] // Consumer on C's /proc/<pid>/maps branch.
     pub(crate) fn can_read_maps(&self, pid: u32) -> Result<bool> {

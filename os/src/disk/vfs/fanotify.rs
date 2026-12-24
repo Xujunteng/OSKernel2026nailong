@@ -686,6 +686,8 @@ impl FileState {
         Ok(0)
     }
 
+    // 一次读取至少要容纳完整事件头。调用者依赖记录长度定位下一项，
+    // 因剩余空间不足而无法返回的记录不能只交付半个头部。
     pub(super) fn read_fanotify<U: User>(
         &mut self,
         index: usize,
@@ -912,6 +914,8 @@ impl FileState {
         Ok(8)
     }
 
+    // 同一个线程可能在等待授权期间丢失原描述符。重试时用打开描述槽与 inode
+    // 重新核对请求身份，避免旧对象的许可被另一次读操作消费。
     pub(super) fn fanotify_access(
         &mut self,
         slot: usize,

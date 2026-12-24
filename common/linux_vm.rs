@@ -575,6 +575,8 @@ impl VmLayout {
         address as isize
     }
 
+    /// 改变保护属性时，软件区间表与架构页表必须描述同一结果。
+    /// 预留区先生成候选布局，后端成功后才发布。失败时旧布局仍用于后续查询。
     /// Change access on whole pages while retaining their reservation and sharing.
     /// The backend must keep backing and contents intact and reject any request
     /// exceeding the file mapping's original access before changing any leaf.

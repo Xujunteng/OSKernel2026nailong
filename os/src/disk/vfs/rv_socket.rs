@@ -649,6 +649,8 @@ impl FileState {
         .map(|n| len.min(n))
     }
 
+    // 等待后的调用需要重新核对 SocketId，因为同一个 fd 可能已经被关闭并
+    // 重新分配。地址结构和载荷缓冲区也要按本次传输方向分别检查。
     /// A small scalar send or receive on the ordinary syscall path. Return
     /// None only before attempting any network operation. A retry after a
     /// wait must repeat both the socket identity check and all translations.

@@ -606,6 +606,8 @@ fn decode(
     Ok((image, path))
 }
 
+// TLS 模板既有文件范围，也有进程中的虚拟地址范围。验证时应把初始化
+// 字节和额外零填充区分开，不能把整段内存长度都算作文件中可读取的内容。
 /// The startup runtime discovers PT_TLS through AT_PHDR. It allocates its own
 /// thread block, copies the initializer, zeroes the tail and installs tp.
 fn validate_tls(

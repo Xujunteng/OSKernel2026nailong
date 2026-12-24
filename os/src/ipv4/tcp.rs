@@ -218,6 +218,8 @@ impl Network {
         let smoltcp::socket::Socket::Tcp(mut s) = self.sockets.remove(h.socket) else {
             unreachable!()
         };
+        // 只有双向队列均已清空、容量仍符合本机连接预算时才保留缓冲。
+        // 连接状态已经结束不能单独证明应用已读尽最后一批数据。
         if s.recv_capacity() > LOCAL_RINGS.rx
             || s.send_capacity() > LOCAL_RINGS.tx
             || s.recv_queue() != 0
@@ -588,6 +590,8 @@ impl Network {
     // loopback only, a local connect lets us size one empty slot before
     // that SYN. Do not charge the larger ring to every backlog entry.
     // Replacing an idle listener must not disturb any in-flight handshake.
+    // 只为可配对的本机端点准备两侧状态。若缺少匹配的监听者，
+    // 调用方仍需按普通连接流程判断可达性和错误，不能在这里推断握手完成。
     fn prepare_local_pair(
         &mut self,
         to: Endpoint,
@@ -1069,6 +1073,8 @@ pub(crate) fn send(
         Ok(count)
     })
 }
+// 进入这里时已发送 done 字节。后续可用空间或本轮预算不足时保留进度，
+// 再次取用户数据也从成功前缀之后开始，不能重复发送首段。
 /// A synchronous local ACK can free a whole transmit ring before the
 /// writer returns. Use at most one peer window of extra work per syscall.
 /// A later fault or a full queue never rolls back the committed prefix.

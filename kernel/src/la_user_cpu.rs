@@ -462,6 +462,8 @@ fn populate_stack_page(page: *mut u8, flags: &mut u8) {
     }
 }
 
+// 先确认地址落在栈区，再将它换算到映像之后的权限槽。
+// 用户栈的起始虚拟地址与后备存储中的第零页并不对应。
 #[cfg(feature = "la-suite")]
 fn stack_access(va: usize) -> Option<u8> {
     if !stack_contains(va) {
@@ -926,6 +928,8 @@ pub(super) fn vfs_realtime() -> Option<(i64, u32)> {
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    // RAM 文件页也可能映射回用户空间。允许直接复制前需要确认用户缓冲区
+    // 独立于文件页，单凭用户虚拟地址不同无法推断两个物理范围不重叠。
     fn independent_ram_buffer(ptr: usize, len: usize, _store: bool) -> bool {
         suite_vm::independent_ram_buffer(ptr, len)
     }
