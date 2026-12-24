@@ -45,6 +45,7 @@ for mode in contest default; do
     tr -d '\r' < "$tmp/log" > "$tmp/serial"
     cat "$tmp/serial"
     grep -Fxq 'rv thread pressure created=2048 checked=2048' "$tmp/serial"
+    grep -Fxq 'rv worker fork and private TLS checked=16' "$tmp/serial"
     grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
     grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
     if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi

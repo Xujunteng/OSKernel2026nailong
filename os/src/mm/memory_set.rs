@@ -42,6 +42,9 @@ pub struct MemorySet {
     areas: Vec<MapArea>,
     #[cfg(feature = "disk-suite")]
     guest_vm: Option<Box<GuestVm>>,
+    // 保留原有 fork 预算，独立管理的线程陷入页也计入已用帧数。
+    #[cfg(feature = "disk-suite")]
+    thread_traps: usize,
 }
 
 /// A schedulable task's reference to its address space. A Linux thread shares
@@ -50,6 +53,10 @@ pub struct TaskAddressSpace {
     memory: Option<Arc<UPSafeCell<MemorySet>>>,
     #[cfg(feature = "disk-suite")]
     trap_address: usize,
+    // 主任务的固定陷入页仍随地址空间复制。只有共享地址空间的任务
+    // 在此直接拥有一张主管态可读写的帧，不再单独申请 MapArea 和 Vec。
+    #[cfg(feature = "disk-suite")]
+    thread_trap: Option<FrameTracker>,
 }
 
 impl TaskAddressSpace {
@@ -117,6 +124,8 @@ impl TaskAddressSpace {
             memory: Some(Arc::new(unsafe { UPSafeCell::new(memory) })),
             #[cfg(feature = "disk-suite")]
             trap_address: TRAP_CONTEXT,
+            #[cfg(feature = "disk-suite")]
+            thread_trap: None,
         }
     }
 
@@ -147,6 +156,10 @@ impl TaskAddressSpace {
     }
 
     pub(crate) fn trap_ppn(&self) -> PhysPageNum {
+        #[cfg(feature = "disk-suite")]
+        if let Some(frame) = &self.thread_trap {
+            return frame.ppn;
+        }
         self.live()
             .exclusive_access()
             .translate(VirtAddr::from(self.trap_address()).floor())
@@ -195,14 +208,18 @@ impl TaskAddressSpace {
             .and_then(|offset| TRAP_CONTEXT.checked_sub(offset))
             .ok_or(-12isize)?;
         let mut memory = self.live().exclusive_access();
-        memory.insert_framed_area(
-            trap_address.into(),
-            (trap_address + PAGE_SIZE).into(),
-            MapPermission::R | MapPermission::W,
-        );
+        // 新帧由 frame_alloc 完整清零。页表预留失败时局部所有者自行回收，
+        // 尚未发布有效叶子，也没有增加计数。
+        let frame = frame_alloc().ok_or(-12isize)?;
+        memory
+            .page_table
+            .map_thread_trap(VirtAddr::from(trap_address).floor(), frame.ppn)
+            .ok_or(-12isize)?;
+        memory.thread_traps += 1;
         Ok(Self {
             memory: Some(Arc::clone(self.live())),
             trap_address,
+            thread_trap: Some(frame),
         })
     }
 
@@ -243,10 +260,15 @@ impl TaskAddressSpace {
         #[cfg(feature = "disk-suite")]
         crate::trap::leave_resident();
         #[cfg(feature = "disk-suite")]
-        if self.trap_address != TRAP_CONTEXT {
-            memory
-                .exclusive_access()
-                .remove_area_with_start_vpn(VirtAddr::from(self.trap_address).floor());
+        if let Some(frame) = self.thread_trap.take() {
+            // 地址空间仍可能由其它线程共享。先清叶再归还帧，重复释放由
+            // 外层 memory.take() 拦住，退出、exec 以及失败回滚走同一条路径。
+            let mut space = memory.exclusive_access();
+            space
+                .page_table
+                .unmap(VirtAddr::from(self.trap_address).floor());
+            space.thread_traps -= 1;
+            drop(frame);
         }
         if Arc::strong_count(&memory) == 1 {
             memory.exclusive_access().recycle_data_pages();
@@ -277,7 +299,7 @@ impl MemorySet {
         let private_pages = self.guest_vm.as_deref().map_or(0, GuestVm::private_pages);
         let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
         super::frame_allocator::have_frames(
-            data + private_pages + self.page_table.table_frames() + stack + 3,
+            data + self.thread_traps + private_pages + self.page_table.table_frames() + stack + 3,
         )
     }
 
@@ -288,6 +310,8 @@ impl MemorySet {
             areas: Vec::new(),
             #[cfg(feature = "disk-suite")]
             guest_vm: None,
+            #[cfg(feature = "disk-suite")]
+            thread_traps: 0,
         }
     }
     ///Get pagetable `root_ppn`
@@ -315,8 +339,7 @@ impl MemorySet {
             .find(|(_, area)| area.vpn_range.get_start() == start_vpn)
         {
             area.unmap(&mut self.page_table);
-            // Only supervisor stacks and per-thread trap frames are
-            // removed here. Their slots after the image are unordered.
+            // 此处移除独立的内核栈区域，映像之后的槽不要求保持原顺序。
             self.areas.swap_remove(idx);
         }
     }

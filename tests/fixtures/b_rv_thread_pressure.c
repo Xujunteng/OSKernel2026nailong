@@ -4,6 +4,8 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 enum { COUNT = 2048 };
 static pthread_t handles[COUNT];
@@ -17,6 +19,31 @@ static void *worker(void *arg)
         return NULL;
     cookie = id * 17 + 3;
     answers[id - 1] = cookie;
+    return arg;
+}
+
+// 主线程阻塞在 join，工作线程以自己的栈、TLS 和返回位置发起 fork。
+// 子进程用固定陷入页恢复。它改写的栈和 TLS 不能污染父线程。
+static void *fork_worker(void *arg)
+{
+    const uintptr_t id = (uintptr_t)arg;
+    volatile uintptr_t local = 31 * id + 5;
+    if (cookie != 0)
+        return NULL;
+    cookie = id * 13 + 7;
+    pid_t child = fork();
+    if (child == 0) {
+        if (local != 31 * id + 5 || cookie != id * 13 + 7)
+            _exit(1);
+        local = 0;
+        cookie = 0;
+        _exit(40 + (int)id);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 40 + (int)id ||
+        local != 31 * id + 5 || cookie != id * 13 + 7)
+        return NULL;
     return arg;
 }
 
@@ -48,6 +75,16 @@ int main(void)
         ++checked;
     }
     printf("rv thread pressure created=%u checked=%u\n", created, checked);
+    for (uintptr_t i = 1; i <= 16; ++i) {
+        pthread_t handle;
+        void *result = NULL;
+        if (pthread_create(&handle, &attr, fork_worker, (void *)i) ||
+            pthread_join(handle, &result) || result != (void *)i || cookie != 0) {
+            printf("failed worker fork at %lu\n", (unsigned long)i);
+            return 4;
+        }
+    }
+    puts("rv worker fork and private TLS checked=16");
     if (pthread_attr_destroy(&attr))
         return 3;
     return created != COUNT || checked != COUNT || cookie != 0;

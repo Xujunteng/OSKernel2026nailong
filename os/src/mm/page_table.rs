@@ -300,6 +300,17 @@ impl PageTable {
         }
         result
     }
+    /// 共享地址空间内的线程陷入页只供内核使用，不能暴露用户位或执行位。
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn map_thread_trap(&mut self, vpn: VirtPageNum, ppn: PhysPageNum) -> Option<()> {
+        let pte = self.find_pte_create(vpn)?;
+        if pte.bits != 0 {
+            return None;
+        }
+        *pte = PageTableEntry::new(ppn, PTEFlags::V | PTEFlags::R | PTEFlags::W);
+        Some(())
+    }
+
     #[allow(unused)]
     pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
         let pte = self.find_pte_create(vpn).unwrap();
