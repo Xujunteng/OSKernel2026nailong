@@ -66,6 +66,7 @@ probe() {
         grep -Fxq 'LA parked truncate passed' "$dir/serial"
         grep -Fxq 'LA high anonymous mapping passed' "$dir/serial"
     else
+        grep -Fxq 'RV file mapping lifetime passed' "$dir/serial"
         grep -Fxq 'RV file buffers passed' "$dir/serial"
         grep -Fxq 'RV thread state passed' "$dir/serial"
         grep -Fxq 'RV private stores passed' "$dir/serial"

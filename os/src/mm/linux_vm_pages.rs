@@ -49,6 +49,9 @@ struct TextPage {
 
 enum FileSlot {
     Single(Box<[MappedPage; 1]>),
+    // 一组连续的 RAM 文件页只共享分配，不跨进程共享可变描述符。
+    // 每个下标只有一个拥有者，PTE 引用的元素在最后一个槽释放前不会移动。
+    Batch(Arc<Vec<MappedPage>>, usize),
     Text(Arc<Vec<TextPage>>, usize),
 }
 
@@ -58,12 +61,23 @@ impl core::ops::Deref for FileSlot {
     fn deref(&self) -> &MappedPage {
         match self {
             Self::Single(page) => &page[0],
+            Self::Batch(pages, index) => &pages[*index],
             Self::Text(pages, index) => &pages[*index].page,
         }
     }
 }
 
 impl FileSlot {
+    // 先为整组取得稳定存储。内存碎片或共享头分配失败均可回到单页路径。
+    fn batch(source: &Arc<MappedNode>, offset: usize, n: usize) -> Option<Arc<Vec<MappedPage>>> {
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(n).ok()?;
+        for i in 0..n {
+            pages.push(MappedPage::new(Arc::clone(source), offset + i * PAGE));
+        }
+        Arc::try_new(pages).ok()
+    }
+
     fn inherit(&self, writable: bool) -> Result<Self, isize> {
         match self {
             Self::Text(pages, index) => {
@@ -73,14 +87,17 @@ impl FileSlot {
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 Ok(Self::Text(Arc::clone(pages), *index))
             }
-            Self::Single(page) => Ok(Self::Single(page[0].fork(writable)?)),
+            Self::Single(_) | Self::Batch(..) => Ok(Self::Single(self.fork(writable)?)),
         }
     }
 }
 
 impl Drop for FileSlot {
     fn drop(&mut self) {
-        if let Self::Text(pages, index) = self {
+        if let Self::Batch(pages, index) = self {
+            // 部分解除映射也必须立刻归还该页的缓存引用或私有帧。
+            pages[*index].release_resident();
+        } else if let Self::Text(pages, index) = self {
             let entry = &pages[*index];
             if entry
                 .users
@@ -500,7 +517,8 @@ impl UserPages {
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
-            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot)?);
+            let source =
+                Arc::try_new(MappedNode::open(file.fd, file.shared, prot)?).map_err(|_| ENOMEM)?;
             if prot == 5 && !file.shared && !source.0.is_ram() {
                 let mut text = Vec::new();
                 text.try_reserve_exact(count).map_err(|_| ENOMEM)?;
@@ -510,17 +528,35 @@ impl UserPages {
                         users: core::sync::atomic::AtomicUsize::new(1),
                     });
                 }
-                let text = Arc::new(text);
+                let text = Arc::try_new(text).map_err(|_| ENOMEM)?;
                 for index in 0..count {
                     fresh.push(Backing::File(FileSlot::Text(Arc::clone(&text), index)));
                 }
             } else {
-                for index in 0..count {
+                // 零散解除映射最多保留组内的空描述符。只对 RAM 文件数据映射分批，
+                // 不预读文件或预分配物理页，失败时仍由原路径逐页申请。
+                const CHUNK: usize = 32;
+                let mut grouped = matches!(prot, 1 | 3) && source.0.is_ram();
+                let mut index = 0;
+                while index < count {
                     let offset = file.offset + index * PAGE;
-                    fresh.push(Backing::File(FileSlot::Single(MappedPage::reserve(
-                        Arc::clone(&source),
-                        offset,
-                    )?)));
+                    let n = (count - index).min(CHUNK);
+                    if grouped
+                        && n > 1
+                        && let Some(batch) = FileSlot::batch(&source, offset, n)
+                    {
+                        for i in 0..n {
+                            fresh.push(Backing::File(FileSlot::Batch(Arc::clone(&batch), i)));
+                        }
+                        index += n;
+                    } else {
+                        grouped = false;
+                        fresh.push(Backing::File(FileSlot::Single(MappedPage::reserve(
+                            Arc::clone(&source),
+                            offset,
+                        )?)));
+                        index += 1;
+                    }
                 }
             }
         } else {
@@ -541,7 +577,14 @@ impl UserPages {
                 backing,
                 prot,
             };
-            page.map(table);
+            // 只有刚构造的完整批次可在首槽一次安装；保护变更及重映射仍逐页处理。
+            match &page.backing {
+                Backing::File(FileSlot::Batch(pages, 0)) => {
+                    table.defer_files(VirtAddr::from(addr).floor(), pages, leaf_flags(prot));
+                }
+                Backing::File(FileSlot::Batch(..)) => {}
+                _ => page.map(table),
+            }
             self.entries.push(page);
         }
         Ok(())

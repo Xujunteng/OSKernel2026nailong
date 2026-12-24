@@ -315,20 +315,42 @@ impl PageTable {
         page: &super::linux_vm_pages::MappedPage,
         flags: PTEFlags,
     ) {
-        let address = core::ptr::from_ref(page).expose_provenance();
-        assert_eq!(address >> 44, 0);
-        let ppn = PhysPageNum::from(address);
-        let pte = self.find_pte(vpn).expect("prepared file leaf");
-        assert_eq!(pte.bits, 0, "deferred file replaces a live PTE");
-        *pte = PageTableEntry::new(ppn, flags);
-        pte.bits |= DEFERRED_FILE;
+        self.defer_files(vpn, core::slice::from_ref(page), flags);
+    }
+
+    // 所有中间表已预留。每次只借用同一张末级页表内的槽，
+    // 跨 2 MiB 边界时重新查表，仍为每页记录独立的稳定描述符。
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn defer_files(
+        &mut self,
+        mut vpn: VirtPageNum,
+        mut pages: &[super::linux_vm_pages::MappedPage],
+        flags: PTEFlags,
+    ) {
+        while !pages.is_empty() {
+            let table = self.find_l0_table(vpn).expect("prepared file leaf");
+            let tail = &mut table[vpn.indexes()[2]..];
+            let n = tail.len().min(pages.len());
+            for (pte, page) in tail.iter_mut().zip(&pages[..n]) {
+                let address = core::ptr::from_ref(page).expose_provenance();
+                assert_eq!(address >> 44, 0);
+                assert_eq!(pte.bits, 0, "deferred file replaces a live PTE");
+                *pte = PageTableEntry::new(PhysPageNum::from(address), flags);
+                pte.bits |= DEFERRED_FILE;
+            }
+            vpn.0 += n;
+            pages = &pages[n..];
+        }
     }
 
     #[cfg(feature = "disk-suite")]
     pub(super) fn read_fault(&self, vpn: VirtPageNum) -> bool {
-        let Some(leaf) = self.find_pte(vpn) else {
+        let Some(table) = self.find_l0_table(vpn) else {
             return false;
         };
+        let (leaf, tail) = table[vpn.indexes()[2]..]
+            .split_first_mut()
+            .expect("leaf index");
         let first = *leaf;
         if !first.deferred_file()
             || !first.flags().contains(PTEFlags::U | PTEFlags::R)
@@ -340,10 +362,8 @@ impl PageTable {
         // before a permission, mapping, cache or page-table boundary.
         let ro = PTEFlags::U | PTEFlags::R;
         if first.flags() == ro {
-            for distance in 1..32.min(512 - vpn.0 % 512) {
-                let Some(next) = self.find_pte(VirtPageNum(vpn.0 + distance)) else {
-                    break;
-                };
+            for (index, next) in tail.iter_mut().take(31).enumerate() {
+                let distance = index + 1;
                 if !next.deferred_file() || next.flags() != ro {
                     break;
                 }
