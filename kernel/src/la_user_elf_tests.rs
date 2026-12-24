@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+//! 用固定布局的 ELF 样本隔离装载器行为。分别核对段数据、初始栈、TLS 与
+//! 解释器入口。测试直接观察生成的映像，不依赖块设备或真实陷入返回。
 use super::*;
 use linux_elf::{ElfAbi, tests::pie_fixture_for};
 

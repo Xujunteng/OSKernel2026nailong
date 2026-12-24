@@ -546,6 +546,8 @@ impl Pipes {
         self.poll_generation = self.poll_generation.wrapping_add(1);
     }
 
+    // 读端和写端分别计数。最后一个写端关闭会使空队列上的读取者看到 EOF，
+    // 最后一个读端关闭则改变写入结果。两者都会使此前的等待判断过期。
     pub(super) fn close(&mut self, ram: &mut Ram, index: usize, reader: bool) {
         let queue = &mut self.queues[index];
         let count = if reader {
@@ -666,6 +668,8 @@ impl Pipes {
         self.queues[index].packet_mode
     }
 
+    // 这里仅观察可读前缀，消费位置由提交读取的步骤推进。包模式还要以当前包
+    // 为界。队列为空且仍有写者时需要等待，不能提前把空读解释为 EOF。
     pub(super) fn peek(
         &self,
         ram: &Ram,

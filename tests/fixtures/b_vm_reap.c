@@ -55,7 +55,7 @@ static void stack_lifetime(void) {
         }
     }
 #ifdef __riscv
-    // Allow a few new kernel stack directory pages, not 24 live stacks.
+    // waitid 只观察退出状态，尚未回收子进程。允许少量页表开销，不能仍占着 24 份栈。
     CHECK(free_pages() + 8 >= start);
 #else
     (void)start;
@@ -361,8 +361,8 @@ static void thread_state(void) {
     SAY("RV thread state passed\n");
 }
 
-// Consecutive first writes cross both page and trap-window boundaries.
-// The faulting store must replay exactly. Its input registers must survive.
+// 让首次写入连续跨越页边界和陷阱窗口。补页返回后必须重试原存储指令，
+// 并保留它的输入寄存器，否则跳过写入或写入错误的值都会改变回读结果。
 static void zero_stores(void) {
     enum { PAGES = 640, PAGE = 4096 };
     i64 r = SYS(222,0,PAGES*PAGE,3,0x22,-1,0);
@@ -575,8 +575,8 @@ static void parked_roots(void) {
     SAY("LA parked truncate passed\n");
 }
 
-// Exercise the high anonymous window on the 1 GiB virt machine. A second
-// mapping must see zeroes, and only resident pages may consume high RAM.
+// 在 1 GiB virt 机的高地址区重复映射。预留和逐页读零都不消耗私有数据页，
+// 写遍整个区间后才应扣除对应页数。解除映射应归还全部页，下一轮再检查初值。
 static void large_private(void) {
     const i64 bytes = 50L << 20, pages = bytes / 4096;
     const i64 before = free_pages();

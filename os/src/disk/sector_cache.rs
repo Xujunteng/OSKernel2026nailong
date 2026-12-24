@@ -150,6 +150,8 @@ impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
         }
     }
 
+    // 槽号仅由扇区号取模得到。只有完整标签也相等时才能失效，
+    // 否则一次延迟的失效请求会误删替换进来的扇区。
     pub(super) fn invalidate(&mut self, sector: u64) {
         // 介质更新后，旧扇区副本不能再命中，否则后续读取会看到写入前的数据。
         let slots = self.0.as_mut();
@@ -177,6 +179,8 @@ impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
         self.insert_sectors(first, data);
     }
 
+    /// 按扇区依次复制。返回 false 时，输出前缀可能已经写入，
+    /// 调用者必须重新取得完整请求，不能把前缀当作一次成功的短读。
     pub(super) fn copy_sectors(&self, first: u64, out: &mut [u8]) -> bool {
         debug_assert!(out.len().is_multiple_of(SECTOR_BYTES));
         let (sectors, _) = out.as_chunks_mut::<SECTOR_BYTES>();

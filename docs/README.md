@@ -6,6 +6,7 @@
 
 | 想核对的问题 | 报告与证据 |
 | --- | --- |
+| 如何定位大文件中的实现和测试，判断一次调用该返回还是重试 | [源码阅读与修改约定](project-contract.md#源码阅读与修改约定) |
 | 两套内核如何从启动进入用户态 | [第二章](design.md#boot) · [第三章](design.md#platform) · [平台证据](a-platform-evidence.md) |
 | 如何重放程序行为，怎样核对平台分数 | [第四章](design.md#userspace) · [第六章](design.md#results) · [程序与成绩记录](b-user-evidence.md) |
 | 删除文件、共享页和挂载回收的边界 | [第五章](design.md#storage) · [附录 B](design.md#storage-tests) |

@@ -284,6 +284,8 @@ impl TaskControlBlock {
         self.tgid.0
     }
 
+    // 共享虚拟内存仍需要新的任务身份和独立的寄存器现场。
+    // 线程关系由 thread 参数决定，不能由两者持有同一地址空间推断。
     #[cfg(feature = "disk-suite")]
     pub(crate) fn clone_vm(self: &Arc<Self>, thread: bool) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();

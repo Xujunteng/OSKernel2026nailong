@@ -237,6 +237,8 @@ unsafe fn enter(
             let mut changed = false;
             #[cfg(feature = "la-suite")]
             let mut faults = 0;
+            // 内层循环限制一次进入可以连续处理的异常数，缺页另有更小的预算。
+            // 计时中断与非用户态异常优先退出，交给外层统一分派。
             for _ in 0..4096 {
                 if context.plv != 3 || context.estat & super::timer::IRQ != 0 {
                     break;

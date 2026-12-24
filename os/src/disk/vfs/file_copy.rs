@@ -932,6 +932,8 @@ impl FileState {
     }
 }
 
+// 空指针表示沿用打开描述中的当前位置。非空指针即使保存的数值为零，
+// 也表示显式从文件开头复制，调用方要区分两种偏移的回写位置。
 fn copy_offset<U: User>(pointer: usize, cursor: u64) -> Result<u64> {
     if pointer == 0 {
         return Ok(cursor);

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux OverlayFS mount, merged namespace, copy-up, whiteout and logical inode identity.
+//!
+//! 一次路径查找返回合并视图中的节点。复制到上层改变的是承载数据的对象，
+//! 已打开文件仍需按原逻辑节点识别。查找、复制和删除必须对同名下层项的
+//! 可见性作出一致判断，否则删除之后再查找会让旧文件重新出现。
 use super::{
     EBUSY, EINVAL, ENOENT, ENOMEM, ENOTDIR, EROFS, Ext4, FIRST_INODE as RAM_FIRST_INODE, FileState,
     IO_BYTES, MAX_PATH, Metadata, ReadAt, Result, User, errno, ext2, ext4, fat, procfs, ram, rtc,
@@ -430,6 +434,8 @@ impl FileState {
         }
     }
 
+    // 白化项表示这里明确隐藏了一个下层名字。它与上层查找未命中的处理相反，
+    // 即使下层存在同名文件也不能继续向下查找。
     fn ovl_upper_is_whiteout(&self, ino: u32) -> bool {
         if ext2::contains(ino) {
             self.ext2_media()
@@ -659,6 +665,8 @@ impl FileState {
         }
     }
 
+    // 要在上层创建子项，必须先有对应的上层父目录。逐级补目录时保留原来的
+    // 下层关系，否则只写入一个文件就可能使同目录下其他下层文件不可见。
     pub(super) fn overlay_ensure_upper_dir<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -806,6 +814,8 @@ impl FileState {
             overlay.next_work_seq = seq.wrapping_add(1).max(1);
             seq
         };
+        // RAM 和 ext2 都先用工作目录里的临时名接收内容。数据、属性与目标名
+        // 分开准备，避免复制中途空间耗尽时让读者看到只有前半段的新文件。
         let mut stage_name = alloc::string::String::new();
         let _ = write!(stage_name, "#cu{seq}");
         let staged = if ext2::contains(parent_upper) {
@@ -908,6 +918,8 @@ impl FileState {
                 }
                 Ok(())
             })();
+            // 失败时临时目录项和其引用的 inode 是两层资源。清理暂存对象后仍需
+            // 返回原始复制错误，便于调用方区分写入不足与路径查找失败。
             if let Err(error) = copy_result {
                 if let Ok(mut disk) = self.ext2_media() {
                     let _ = self.ext2_mount.borrow_mut().unlink(
@@ -1166,6 +1178,8 @@ impl FileState {
         self.overlay_check_writable(parent)?;
         let mount_id = self.overlay.borrow().node(parent)?.mount_id;
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        // 为新文件腾出名字之前先记下白化项。创建上层对象和分配合并节点
+        // 都可能失败，两条失败路径都要尝试恢复遮挡，避免下层同名项重新可见。
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
         let created = if ext2::contains(parent_upper) {
             let create_res = self.ext2_mount.borrow_mut().create_file(
@@ -1569,6 +1583,8 @@ impl FileState {
         }
     }
 
+    // 先判断父目录是否允许合并下层，再区分上层真实对象、白化项与缺项。
+    // 上层目录可与下层目录共同贡献子项，普通文件则只选择一个数据来源。
     pub(super) fn overlay_lookup<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -2094,6 +2110,8 @@ impl FileState {
         }
     }
 
+    // 删除名字不等于立即释放视图节点。回收时仍需核对打开引用以及上下层
+    // 对象的使用情况，保留已经打开的文件所需的身份。
     pub(super) fn collect_overlay(&mut self, inode: u32) {
         if !contains(inode) {
             return;
@@ -2374,6 +2392,8 @@ impl FileState {
         Ok(())
     }
 
+    // 若旧名在下层仍存在，单独删除上层副本会让下层名字再次可见。
+    // 因此要分别考虑是否删除上层实体，以及原位置是否需要白化项。
     pub(super) fn overlay_unlink<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -2564,6 +2584,8 @@ impl FileState {
         Ok(())
     }
 
+    // 移动操作同时改变两个位置。源位置要继续遮住旧的下层项，目标位置要
+    // 处理被替换的对象。源和目标各自是否存在下层副本不能混为一个条件。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn overlay_rename<R: ReadAt>(
         &mut self,

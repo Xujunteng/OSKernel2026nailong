@@ -482,6 +482,8 @@ impl ReadAt for DiskDevice {
         self.sectors * SECTOR as u64
     }
 
+    // 把任意字节区间拆成适合设备的请求。满足扇区对齐与长度条件时可批量读，
+    // 首尾不足整块的部分仍只复制调用者请求的字节，不能把预读长度当返回量。
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), ext4::Error> {
         if offset
             .checked_add(dst.len() as u64)

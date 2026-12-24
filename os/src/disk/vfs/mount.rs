@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Mounts of RAM-backed tmpfs and VFAT on registered VirtIO volumes.
+//!
+//! 同一后端可以出现在多个挂载位置。查找路径时使用实例编号，复制命名空间时
+//! 重写实例之间的关系，卸载时先判断路径是否仍可达，最后再判断后端能否释放。
+//! `detach_mount` 与 `reap_detached` 分开，使仍持有文件的进程能完成后续操作。
 use super::{
     EBUSY, EINVAL, ENODEV, ENOTDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
     Result, User, errno, ext2, ext4, fat, overlay, procfs, rtc,
@@ -289,6 +293,8 @@ impl FileState {
             .map(|m| m.id)
     }
 
+    // 复制的是挂载拓扑，底层节点仍可复用。返回旧编号与新编号的对应关系，
+    // 让调用方同步更新根目录与工作目录，避免把新空间的路径解析回原挂载树。
     pub(super) fn clone_mount_ns(&mut self, old_ns: u32) -> Result<(u32, Vec<(u32, u32)>)> {
         let old_root = self
             .instances
@@ -397,6 +403,8 @@ impl FileState {
         self.reap_detached();
     }
 
+    // 工作目录可能与别的任务共享。先分离路径状态，再把挂载编号切到副本，
+    // 这样仍在原命名空间中的任务会继续使用它自己的目录视图。
     pub(super) fn unshare_mount_ns(&mut self) -> Result<()> {
         self.unshare_fs()?;
         let old_ns = self.tasks[self.current].mnt_ns.max(1);
@@ -988,6 +996,8 @@ impl FileState {
         }
     }
 
+    // 传播目标取决于本次操作之前的挂载关系。先收集接收者，避免把本轮刚创建的
+    // 实例又当作新的传播起点，也便于在真正挂接前验证目标位置。
     #[allow(clippy::too_many_arguments)]
     fn collect_propagation_receivers<R: ReadAt>(
         &self,
@@ -1115,6 +1125,8 @@ impl FileState {
         Ok(peers)
     }
 
+    // 复制子树时需要同时记住原挂载的父子关系和目标空间的新编号。
+    // 新子项必须接到对应的副本上，不能把原树中的父编号直接写入新实例。
     #[allow(clippy::too_many_arguments)]
     fn stage_subtree_children<R: ReadAt>(
         &self,
@@ -1513,6 +1525,8 @@ impl FileState {
         if !dst.is_directory() && (!dst.is_file() || name.len == 0) {
             return Err(EINVAL);
         }
+        // 接收传播的挂载实例也要分配编号。先在局部变量中推进编号，收集完
+        // 接收点并预留空间后再修改原挂载树，避免只移动了源端。
         let mut next_id = self.next_mount_id;
         let mut next_pg = self.next_peer_group;
         let promoted_pg = if dst_inst.is_shared() && current.peer_group == 0 {
@@ -1715,6 +1729,8 @@ impl FileState {
         Ok(0)
     }
 
+    // 为一次成组移除判断忙状态时，可排除本轮一起处理的子挂载。
+    // 仍被打开文件或进程路径持有的实例不能仅因子树也要卸载就视为空闲。
     fn instance_busy_excluding(&self, id: u32, ignore_children: &[u32]) -> bool {
         // 工作目录、打开文件和映射仍可持有挂载，不能只检查子挂载。
         self.files.iter().flatten().any(|open| open.mount == id)
@@ -2190,6 +2206,8 @@ impl FileState {
         Ok(result)
     }
 
+    // 分离只切断从原挂载点进入的路径。已经持有实例的打开文件和目录仍可存活，
+    // 后续关闭或路径变更释放引用后，回收过程才有机会真正移除实例。
     fn detach_mount(&mut self, target: super::PathRef) -> Result<usize> {
         let inst = *self.instance_at_root(target).ok_or(EINVAL)?;
         if inst.is_ns_root() || inst.is_proc_base() {
@@ -2296,6 +2314,8 @@ impl FileState {
         }
     }
 
+    // 挂载实例和实际卷的生命周期不同。释放某个视图前要分别检查根实例、
+    // 仍在使用的挂载和后端引用，不能把每次卸载都视为最后一次关闭设备。
     fn release_instance(&mut self, target: super::PathRef) -> Result<usize> {
         let instance = *self.instance_at_root(target).ok_or(EINVAL)?;
         if instance.is_ns_root() || instance.is_proc_base() {

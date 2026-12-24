@@ -117,6 +117,8 @@ fn load_xattr_name<U: User>(ptr: usize, buf: &mut [u8; XATTR_NAME_MAX + 2]) -> R
 }
 
 impl FileState {
+    // 按 fd 操作已有打开对象时不再解析一遍原路径。仅用于路径定位的 O_PATH
+    // 描述符还要单独判断，持有节点标识不等于可以读写它的扩展属性。
     fn xattr_target<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,

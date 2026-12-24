@@ -509,6 +509,8 @@ fn decode(
             return Err("ELF exceeds first-case memory limit");
         }
         highest = highest.max(end_page);
+        // 入口必须指向可执行段中实际来自文件的字节。用 filesz 检查上界，
+        // 如果改用 memsz，段尾只靠补零形成的区域也会被当成程序入口。
         executable_entry |= seg.flags & 1 != 0
             && entry >= seg.vaddr
             && entry < seg.vaddr + seg.filesz
@@ -606,6 +608,8 @@ fn decode(
     Ok((image, path))
 }
 
+// TLS 模板既有文件范围，也有进程中的虚拟地址范围。验证时应把初始化
+// 字节和额外零填充区分开，不能把整段内存长度都算作文件中可读取的内容。
 /// The startup runtime discovers PT_TLS through AT_PHDR. It allocates its own
 /// thread block, copies the initializer, zeroes the tail and installs tp.
 fn validate_tls(

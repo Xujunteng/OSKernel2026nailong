@@ -378,6 +378,8 @@ impl PageTable {
         true
     }
 
+    // 延迟文件项保留的是映射意图。先按本次访问检查用户位和权限，
+    // 再尝试装入页面，不能因为后备文件可读就替叶项额外授予写权限。
     #[cfg(feature = "disk-suite")]
     pub(super) fn resolve_file(&self, vpn: VirtPageNum, access: PTEFlags) -> bool {
         let Some(pte) = self.find_pte(vpn) else {

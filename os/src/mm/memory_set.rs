@@ -211,6 +211,8 @@ impl TaskAddressSpace {
         self.live().exclusive_access().linux_vm_syscall(id, args)
     }
 
+    // 文件长度变化既影响后备记录，也影响已经安装的用户页。
+    // 把这两项放在同一地址空间的借用中处理，避免按更新前的布局再次映射。
     #[cfg(feature = "disk-suite")]
     pub(crate) fn invalidate_file(&self, change: crate::disk::FileInvalidation) {
         if let Some(memory) = &self.memory {
@@ -704,6 +706,8 @@ impl MemorySet {
         Ok(memory)
     }
 
+    // 磁盘程序的装载布局来自 ELF 校验阶段。解释器与主程序可能同时映射，
+    // 建立段时要使用各自的虚拟范围，不能把文件内偏移直接当成页表地址。
     #[cfg(feature = "disk-firstcase")]
     fn map_linux_segments(
         &mut self,

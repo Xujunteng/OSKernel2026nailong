@@ -270,6 +270,8 @@ impl FileState {
         Ok(())
     }
 
+    // 先按父进程和发起线程选定文件视图。共享文件表、共享工作目录和加入
+    // 同一线程组是不同选择，不能用其中一个标志推断另外两个。
     pub(crate) fn clone_files(
         &mut self,
         parent_tgid: usize,

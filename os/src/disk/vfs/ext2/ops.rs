@@ -244,6 +244,8 @@ impl Mount {
         Ok(())
     }
 
+    // 创建目录要同时建立父目录中的名字和新目录自己的层次关系。
+    // 检查重复名时先使用父目录的 VFS 标识，进行盘面写入时再换算 ext2 编号。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mkdir(
         &mut self,

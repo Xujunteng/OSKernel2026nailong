@@ -325,6 +325,8 @@ fn attach(
     }
 }
 
+// 解除共享内存要从原挂接起点识别整段。一个地址落在共享页内只能证明
+// 该页被映射，不能据此把它作为独立的挂接记录移除。
 fn detach(vm: &mut Manager, addr: usize, space: &mut AddressSpace<'_>) -> Result<isize, isize> {
     let task = vm.active;
     if !addr.is_multiple_of(PAGE) || !(BASE..BASE + VM_BYTES).contains(&addr) {

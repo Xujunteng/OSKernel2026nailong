@@ -92,6 +92,8 @@ impl FileSlot {
     }
 }
 
+// 批量分配只共享描述符存储。释放一个映射页时要立即放下这个索引持有的
+// 驻留引用，不能等同批最后一个相邻页解除映射后再释放。
 impl Drop for FileSlot {
     fn drop(&mut self) {
         if let Self::Batch(pages, index) = self {
@@ -354,6 +356,8 @@ struct UserPage {
 }
 
 impl UserPage {
+    // 保护位为零的映射仍保留软件记录，但不安装可访问的硬件叶项。
+    // 以后恢复访问时，仍能从后备信息区分文件、共享页与私有内存。
     fn map(&self, table: &mut PageTable) {
         if self.prot == 0 {
             return;
@@ -404,6 +408,8 @@ pub(super) fn leaf_flags(prot: u8) -> PTEFlags {
 }
 
 impl UserPages {
+    // 两次查找都返回第一个不小于边界的位置。右侧使用半开区间，
+    // 这样紧邻区间的第一页不会随本次解锁或解除映射一起移除。
     fn locked_indices(&self, range: &Range<usize>) -> Range<usize> {
         self.locked.partition_point(|addr| *addr < range.start)
             ..self.locked.partition_point(|addr| *addr < range.end)
@@ -765,6 +771,8 @@ impl GuestVm {
                 previous = Some(table);
             }
         }
+        // 子进程的区间表已经应用继承策略，先按它过滤父进程的驻留页。
+        // 文件页还要继承映射引用，单独复制页表项无法维持文件页的生命周期。
         for parent in &self.pages.entries {
             let Some(prot) = layout.page_prot(parent.addr) else {
                 continue; // MADV_DONTFORK

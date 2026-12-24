@@ -448,6 +448,8 @@ fn run_case(case: &Case) -> Outcome {
 }
 
 impl Run {
+    // 延迟回收标记表示需要重新检查子任务状态。先取走本轮标记，
+    // 避免把本轮检查期间新产生的回收请求也清掉。
     fn reap_detached(&mut self) {
         // Reap finished orphans on the idle stack; nobody can wait for them.
         // Only exit and successful exec can detach dead tasks. Avoid walking

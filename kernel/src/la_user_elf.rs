@@ -346,6 +346,8 @@ impl<'a> Program<'a> {
         Ok((self, start))
     }
 
+    // 段的用户虚拟地址决定程序看到的位置，offset 决定映像缓冲中的位置。
+    // 即使两个装载段在缓冲中紧邻，也不能把它们之间的虚拟空洞当作可访问页。
     /// # Safety
     /// The mapping must be the one just prepared for this program. The
     /// caller exclusively owns mapping.used_bytes() writable bytes at dst,

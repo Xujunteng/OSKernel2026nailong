@@ -170,6 +170,8 @@ impl Pending {
         self.standard_records.count_ones() as usize + self.queued_info.len()
     }
 
+    /// 普通信号按位合并，重复到达时保留先前记录。实时信号尽量逐条保存。
+    /// 若只能保留待处理位，实时信号仅允许 SI_USER 降级，其余返回 EAGAIN。
     pub(crate) fn queue(&mut self, number: u32, info: SignalInfo, room: bool) -> Result<(), isize> {
         let signal = bit(number);
         if number < 32 {
@@ -217,6 +219,8 @@ impl Pending {
         SignalInfo::process(0) // Linux synthesizes SI_USER with pid 0 for a bare bit.
     }
 
+    // 消费一条实时记录后，同一编号仍可能排有其他记录。待处理位表示
+    // 这个编号还有工作，与队列条数并非一一对应。
     pub(crate) fn consume(&mut self, signal: usize) {
         if signal >= 32
             && let Some(index) = self
