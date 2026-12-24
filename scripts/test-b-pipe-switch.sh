@@ -50,6 +50,9 @@ for arch in "$@"; do
                 'root eviction and cleanup' 'isolation and remap checks'; do
                 grep -Fq " pipe $marker passed" "$tmp/serial"
             done
+            if [ "$arch" = rv ]; then
+                grep -Fq 'RV pipe mixed readers, shared fds and timeout passed' "$tmp/serial"
+            fi
         fi
         if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi
     done
