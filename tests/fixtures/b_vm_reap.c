@@ -628,6 +628,99 @@ static void heap_guard(void) {
 }
 
 #ifdef __riscv
+// 文件映射可以跨分配批次，但每页的写时复制、缓存引用和释放必须独立。
+static void file_mapping_lifetime(void) {
+    enum { P = 4096, N = 129, OFF = 2 * P };
+    const char name[] = "/tmp/b-mapping-lifetime";
+    const int sizes[] = { 1, 2, 31, 32, 33, 67, N };
+    i64 fd = SYS(56,-100,name,01102,0600,0,0);
+    CHECK(fd >= 3 && SYS(46,fd,OFF+N*P,0,0,0,0) == 0);
+    i64 seed = SYS(222,0,N*P,3,1,fd,OFF);
+    CHECK(seed > 0);
+    volatile unsigned char *src = (void *)seed;
+    for (int i=0; i<N; ++i) src[i*P+7] = i+1;
+    for (unsigned k=0; k<sizeof(sizes)/sizeof(sizes[0]); ++k) {
+        int n = sizes[k], last = (n-1)*P;
+        i64 base = SYS(222,0,n*P,1,2,fd,OFF);
+        CHECK(base > 0);
+        volatile unsigned char *p = (void *)base;
+        for (int i=n-1; i>=0; --i) CHECK(p[i*P+7] == i+1);
+        CHECK(SYS(226,base+last,P,3,0,0,0) == 0);
+        p[last+7] = 201;
+        CHECK(p[last+7] == 201 && src[last+7] == n);
+        if (n > 32) {
+            // 跨批次撤销两个槽，再用匿名页替换其中一个。相邻页仍属于文件。
+            CHECK(SYS(215,base+31*P,2*P,0,0,0,0) == 0);
+            CHECK(SYS(222,base+31*P,P,3,0x32,-1,0) == base+31*P);
+            CHECK(p[30*P+7] == 31 && !p[31*P+7]);
+            p[31*P+7] = 170;
+            CHECK(SYS(222,base+32*P,P,1,0x12,fd,OFF+32*P) == base+32*P);
+            CHECK(p[32*P+7] == 33 && src[31*P+7] == 32);
+            if (n > 33) CHECK(p[33*P+7] == 34 && p[last+7] == 201);
+        }
+        CHECK(SYS(215,base,n*P,0,0,0,0) == 0);
+    }
+    // 初始可写的私有映射在 fork 后独立，写入共享映射要能从文件读回。
+    i64 rw = SYS(222,0,N*P,3,2,fd,OFF);
+    CHECK(rw > 0);
+    volatile unsigned char *r = (void *)rw;
+    r[31*P+7] = 216;
+    i64 worker = SYS(220,17,0,0,0,0,0);
+    CHECK(worker >= 0);
+    if (!worker) {
+        CHECK(r[31*P+7] == 216 && r[32*P+7] == 33);
+        r[31*P+7] = 217;
+        r[32*P+7] = 218;
+        src[64*P+7] = 219;
+        CHECK(r[31*P+7] == 217 && r[32*P+7] == 218);
+        CHECK(SYS(215,rw+31*P,2*P,0,0,0,0) == 0);
+        quit(0);
+    }
+    int code = -1;
+    CHECK(SYS(260,worker,&code,0,0,0,0) == worker && !code);
+    CHECK(r[31*P+7] == 216 && r[32*P+7] == 33 && src[31*P+7] == 32);
+    unsigned char value = 0;
+    CHECK(SYS(227,seed+64*P,P,4,0,0,0) == 0);
+    CHECK(SYS(67,fd,&value,1,OFF+64*P+7,0,0) == 1 && value == 219);
+    src[64*P+7] = 65;
+    CHECK(SYS(215,rw,N*P,0,0,0,0) == 0);
+    i64 pv = SYS(222,0,N*P,1,2,fd,OFF);
+    i64 sh = SYS(222,0,N*P,1,1,fd,OFF);
+    CHECK(pv > 0 && sh > 0);
+    volatile unsigned char *p = (void *)pv, *s = (void *)sh;
+    CHECK(p[31*P+7] == 32 && s[32*P+7] == 33);
+    CHECK(SYS(226,pv+31*P,2*P,3,0,0,0) == 0);
+    CHECK(SYS(226,sh+32*P,P,3,0,0,0) == 0);
+    p[31*P+7] = 202;
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(p[31*P+7] == 202 && p[32*P+7] == 33);
+        p[31*P+7] = 203;
+        p[32*P+7] = 204;
+        s[32*P+7] = 205;
+        CHECK(p[31*P+7] == 203 && p[32*P+7] == 204 && src[32*P+7] == 205);
+        CHECK(SYS(215,pv,P*64,0,0,0,0) == 0 && p[64*P+7] == 65);
+        quit(0);
+    }
+    int status = -1;
+    CHECK(SYS(260,pid,&status,0,0,0,0) == pid && !status);
+    CHECK(p[31*P+7] == 202 && s[31*P+7] == 32 && src[32*P+7] == 205);
+    CHECK(SYS(233,pv+31*P,2*P,4,0,0,0) == 0);
+    CHECK(p[31*P+7] == 32 && p[32*P+7] == 205);
+    CHECK(s[64*P+7] == 65 && p[64*P+7] == 65);
+    CHECK(SYS(46,fd,OFF+64*P,0,0,0,0) == 0);
+    CHECK(SYS(46,fd,OFF+N*P,0,0,0,0) == 0);
+    CHECK(!p[64*P+7] && !s[64*P+7] && s[63*P+7] == 64);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    CHECK(SYS(35,-100,name,0,0,0,0) == 0);
+    CHECK(SYS(215,seed,N*P,0,0,0,0) == 0);
+    CHECK(p[63*P+7] == 64 && s[32*P+7] == 205);
+    CHECK(SYS(215,sh,N*P,0,0,0,0) == 0);
+    CHECK(SYS(215,pv,N*P,0,0,0,0) == 0);
+    SAY("RV file mapping lifetime passed\n");
+}
+
 // Repeated transfers can take the resident window. Exercise a two-page
 // buffer and the ordinary short-transfer fallback at an inaccessible page.
 static void file_buffers(void) {
@@ -721,6 +814,7 @@ void _start(void) {
     stack_lifetime();
     many_workers();
 #ifdef __riscv
+    file_mapping_lifetime();
     file_buffers();
     wide_private();
     discard_private();

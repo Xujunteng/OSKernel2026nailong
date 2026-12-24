@@ -23,6 +23,8 @@
 #![deny(warnings)]
 // Preserve the upstream teaching constructors without adding unused API.
 #![allow(clippy::new_without_default)]
+// 赛事 nightly 上用 Arc::try_new 在用户文件映射分配失败时返回 ENOMEM。
+#![cfg_attr(feature = "disk-suite", feature(allocator_api))]
 #![no_std]
 #![no_main]
 
