@@ -577,7 +577,14 @@ impl UserPages {
                 backing,
                 prot,
             };
-            page.map(table);
+            // 只有刚构造的完整批次可在首槽一次安装；保护变更及重映射仍逐页处理。
+            match &page.backing {
+                Backing::File(FileSlot::Batch(pages, 0)) => {
+                    table.defer_files(VirtAddr::from(addr).floor(), pages, leaf_flags(prot));
+                }
+                Backing::File(FileSlot::Batch(..)) => {}
+                _ => page.map(table),
+            }
             self.entries.push(page);
         }
         Ok(())

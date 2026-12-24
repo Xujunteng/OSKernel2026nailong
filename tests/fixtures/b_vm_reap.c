@@ -660,6 +660,22 @@ static void file_mapping_lifetime(void) {
         }
         CHECK(SYS(215,base,n*P,0,0,0,0) == 0);
     }
+    // 让一批完整描述符跨过两张末级页表，在缺页预取范围内插入保护页。
+    i64 arena = SYS(222,0,4L<<20,3,0x22,-1,0);
+    CHECK(arena > 0);
+    i64 edge = (arena+(3L<<20)) & ~((2L<<20)-1);
+    i64 start = edge-13*P;
+    volatile unsigned char *a = (void *)start;
+    a[-1] = 91;
+    a[67*P] = 92;
+    CHECK(SYS(222,start,67*P,1,0x12,fd,OFF) == start);
+    CHECK(SYS(226,edge+P,P,0,0,0,0) == 0);
+    CHECK(a[7] == 1 && a[12*P+7] == 13 && a[13*P+7] == 14);
+    CHECK(SYS(68,fd,edge+P,1,0,0,0) == -14);
+    CHECK(SYS(226,edge+P,P,1,0,0,0) == 0);
+    for (int j=0; j<67; j++) CHECK(a[j*P+7] == j+1);
+    CHECK(a[-1] == 91 && a[67*P] == 92);
+    CHECK(SYS(215,arena,4L<<20,0,0,0,0) == 0);
     // 初始可写的私有映射在 fork 后独立，写入共享映射要能从文件读回。
     i64 rw = SYS(222,0,N*P,3,2,fd,OFF);
     CHECK(rw > 0);
