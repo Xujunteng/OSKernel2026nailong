@@ -903,6 +903,8 @@ impl Mount {
         Ok(offset)
     }
 
+    // 逐段查找要保留中间节点的类型。若前一段已指向普通文件，
+    // 应在尝试下一次目录查找前返回 ENOTDIR，而非把它当作缺失的末级名称。
     pub(crate) fn resolve_path(&self, disk: &mut impl ReadAt, path: &str) -> Result<Metadata> {
         let mut current = self.metadata(disk, ROOT)?;
         for part in path.split('/').filter(|p| !p.is_empty()) {

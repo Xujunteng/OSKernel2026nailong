@@ -182,6 +182,8 @@ impl TaskManager {
         }
     }
 
+    // 队列中存在高优先级任务并不保证本轮一定派发它。选择还受到实时预算
+    // 阶段约束，保留普通任务的运行机会才能让依赖它们的唤醒条件继续推进。
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
         let now = timer::get_time();

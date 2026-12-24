@@ -456,6 +456,8 @@ fn ensure_image(group: usize, mapping: &ImageMapping) -> Result<View, isize> {
     Ok(view(group))
 }
 
+// 移除映像时先从组槽取出旧区间。槽号可在后续进程中复用，
+// 回收范围必须来自旧记录，不能根据新任务的映像大小倒推。
 pub(super) fn release(group: usize) {
     // SAFETY: the departing address space can no longer enter PLV3.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };

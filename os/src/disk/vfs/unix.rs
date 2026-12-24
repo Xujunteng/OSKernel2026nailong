@@ -239,6 +239,8 @@ impl Sockets {
     fn get_mut(&mut self, id: BoundUnix) -> Result<&mut Endpoint> {
         self.all.iter_mut().find(|s| s.id == id).ok_or(ECONNREFUSED)
     }
+    // 移除端点时末项可能移入被删位置。队列位置不是稳定标识，
+    // 等待者恢复时应按绑定身份重新查找，不能保留上轮搜索的数组下标。
     fn remove(&mut self, id: BoundUnix) -> Option<Endpoint> {
         let pos = self.all.iter().position(|s| s.id == id)?;
         let s = self.all.swap_remove(pos);

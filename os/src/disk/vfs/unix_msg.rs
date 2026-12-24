@@ -174,6 +174,8 @@ impl FileState {
         Ok(())
     }
 
+    // 接收端得到的是在本进程表中安装的新描述符。控制缓冲容量限制可交付的
+    // 数量，截断标志和 CLOEXEC 分别描述消息是否完整与新表项的继承行为。
     fn install_control<U: User>(
         &mut self,
         h: Message,

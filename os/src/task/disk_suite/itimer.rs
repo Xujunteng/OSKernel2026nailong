@@ -306,6 +306,8 @@ pub(crate) fn clear() {
     TARGETS.exclusive_access().start(0, 0, 0);
 }
 
+// 从原截止时间推算已经过了几个完整周期，再跳到下一个未来周期。
+// 若改成从当前时间重新计时，每次晚到的调度延迟都会累积为相位漂移。
 fn advance(t: &mut Timer, now: usize) {
     // Keep the initial phase. Standard SIGALRM coalesces across missed periods.
     let periods = (now.saturating_sub(t.deadline) / t.interval).saturating_add(1);

@@ -182,6 +182,8 @@ impl shebang::ScriptHeaders {
         Ok((image, identity.expect("resolved executable")))
     }
 
+    // 区分调用方指定的起始目录和后续解释器查找。解析可执行文件时的身份
+    // 决定能否复用缓存，不能把主文件的缓存键用于解释器字节。
     /// Cached sibling of `resolve_at`: each lookup may hit an existing offset
     /// in `buffer` without re-reading or evicting other cached binaries.
     pub(crate) fn resolve_at_cached<'a, I>(

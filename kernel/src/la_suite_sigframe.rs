@@ -65,6 +65,8 @@ impl Task {
             .save(signal, info, action, return_mask, UserMemory::store)
     }
 
+    // 恢复的是一整份被打断的用户现场。常规路径允许按需读取用户页，
+    // 状态布局和提交顺序与只处理驻留页的路径共用同一套判断。
     pub(super) fn restore_frame(&mut self) -> Result<(), isize> {
         self.frame_state().restore(UserMemory::load, |_| true)
     }

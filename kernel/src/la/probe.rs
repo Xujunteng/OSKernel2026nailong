@@ -1,3 +1,6 @@
+//! LA64 平台自检。`verify_user` 检查用户态往返，`verify_preemption`
+//! 检查定时抢占，`verify_nx_hits` 检查取指限制。各探针只证明指定的硬件路径，
+//! 不能替代盘内 ELF 装载、系统调用或整组脚本的验证。
 use super::{mm, pci, timer, trap};
 use core::ptr::{NonNull, addr_of, addr_of_mut, read_volatile};
 use mm::{AddressSpace, PAGE_SIZE, Table};

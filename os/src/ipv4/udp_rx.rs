@@ -397,6 +397,8 @@ pub(crate) fn push_resident(
         .then_some(len)
 }
 
+// 驻留路径只在本轮无需轮询网卡时直接读队首。返回 None 可能表示需要
+// 普通路径先推进设备，并不能说明没有待收报文。
 pub(crate) fn pop_resident(
     id: SocketId,
     copy: impl FnOnce(&[u8], Endpoint) -> Result<()>,
