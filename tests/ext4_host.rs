@@ -3929,6 +3929,108 @@ fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
 }
 
 #[test]
+fn pipe_reader_index_resolves_select_and_read_across_private_tables() {
+    use vfs::{PipeReaders, PipeWake, User, select::Select};
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    for offset in [0, 8, 16] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 59, [offset, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+    files.fork_process(2, 3).unwrap();
+    files.fork_process(2, 4).unwrap();
+    HostUser::store(32, &8u64.to_le_bytes()).unwrap();
+    let mut selected = Select::load::<HostUser>(4, [32, 0, 0])
+        .unwrap()
+        .pipe_interest(&files)
+        .unwrap();
+    let queue_a = selected.read_queue(&files).unwrap();
+    let mut readers = PipeReaders::EMPTY;
+    readers.reset(&files);
+    readers.insert(&files, &selected, 0);
+    files.select_process(3).unwrap();
+    let mut read = files.empty_pipe_wait(5).unwrap();
+    let queue_b = read.read_queue(&files).unwrap();
+    assert_ne!(queue_a, queue_b);
+    readers.insert(&files, &read, 1);
+    files.select_process(4).unwrap();
+    let mut buf = [42u8];
+    // 第三条管道的写和读都不能唤醒前两条。先让队尾就绪，再检查队首。
+    for (fd, write, count, expected) in [
+        (8, true, 2, PipeWake::Quiet),
+        (7, false, 2, PipeWake::Quiet),
+        (6, true, 2, PipeWake::Reader(queue_b)),
+        (4, true, 1, PipeWake::Reader(queue_a)),
+    ] {
+        let before = files.local_poll_generation().0;
+        assert_eq!(files.resident_pipe_io(fd, &mut buf, write), Some(1));
+        assert_eq!(readers.transfer(&files, count, before, write), expected);
+        assert_eq!(read.changed(&files), fd == 6 || fd == 4);
+        assert_eq!(selected.changed(&files), fd == 4);
+    }
+}
+
+#[test]
+fn pipe_reader_index_falls_back_for_aliases_shared_tables_and_stale_snapshots() {
+    use vfs::{PipeReaders, PipeWake};
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    files.fork_process(2, 3).unwrap();
+    let reader = files.empty_pipe_wait(3).unwrap();
+    let mut index = PipeReaders::EMPTY;
+    let mut data = [7u8];
+    files.select_process(3).unwrap();
+    let alias = files.empty_pipe_wait(3).unwrap();
+    let other = files.empty_pipe_wait(5).unwrap();
+    for mode in 0..5 {
+        index.reset(&files);
+        index.insert(&files, &reader, 0);
+        // 0. fork 别名重复。1. 信号先摘除旧订阅。2. 超时后补入另一个订阅。
+        // 3. 跳过一次写和一次读。4. 未知事件源。
+        let count = match mode {
+            0 => {
+                index.insert(&files, &alias, 1);
+                2
+            }
+            1 => 0,
+            2 => {
+                index.insert(&files, &other, 0);
+                1
+            }
+            3 => {
+                assert_eq!(files.resident_pipe_io(6, &mut data, true), Some(1));
+                assert_eq!(files.resident_pipe_io(5, &mut data, false), Some(1));
+                1
+            }
+            _ => {
+                index.insert(&files, &files.local_fd_wait(), 1);
+                2
+            }
+        };
+        let before = files.local_poll_generation().0;
+        assert_eq!(files.resident_pipe_io(4, &mut data, true), Some(1));
+        assert_eq!(index.transfer(&files, count, before, true), PipeWake::Scan);
+        assert_eq!(files.resident_pipe_io(3, &mut data, false), Some(1));
+    }
+    files.clone_files(3, 3, 4, true, true, false).unwrap();
+    index.reset(&files);
+    index.insert(&files, &alias, 0);
+    let before = files.local_poll_generation().0;
+    assert_eq!(files.resident_pipe_io(4, &mut data, true), Some(1));
+    assert_eq!(index.transfer(&files, 1, before, true), PipeWake::Scan);
+}
+
+#[test]
 fn parked_pipe_reader_tracks_fork_alias_eof_and_descriptor_replacement() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();

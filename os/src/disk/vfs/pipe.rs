@@ -248,7 +248,6 @@ pub(super) struct Pipes {
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
     pub(super) poll_generation: u64,
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(super) last_transfer: Option<(u64, u16)>,
 }
 
@@ -272,16 +271,12 @@ impl Pipes {
             fifo_end: 0,
             generation: 0,
             poll_generation: 0,
-            #[cfg(any(test, target_arch = "loongarch64"))]
             last_transfer: None,
         }
     }
 
     pub(super) fn reset(&mut self, ram: &mut Ram) {
-        #[cfg(any(test, target_arch = "loongarch64"))]
-        {
-            self.last_transfer = None;
-        }
+        self.last_transfer = None;
         self.fifo_end = 0;
         for queue in &mut self.queues {
             queue.release_pages(ram);
@@ -734,10 +729,7 @@ impl Pipes {
         }
         if was_full || queue.count == 0 {
             self.poll_generation = self.poll_generation.wrapping_add(1);
-            #[cfg(any(test, target_arch = "loongarch64"))]
-            {
-                self.last_transfer = u16::try_from(index).ok().map(|q| (self.poll_generation, q));
-            }
+            self.last_transfer = u16::try_from(index).ok().map(|q| (self.poll_generation, q));
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -836,10 +828,7 @@ impl Pipes {
         }
         if was_empty || queue.capacity.saturating_sub(queue.count) < PIPE_BUF {
             self.poll_generation = self.poll_generation.wrapping_add(1);
-            #[cfg(any(test, target_arch = "loongarch64"))]
-            {
-                self.last_transfer = u16::try_from(index).ok().map(|q| (self.poll_generation, q));
-            }
+            self.last_transfer = u16::try_from(index).ok().map(|q| (self.poll_generation, q));
         }
         self.generation = self.generation.wrapping_add(1);
         queue.read_epoch = queue.read_epoch.wrapping_add(1);

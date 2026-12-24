@@ -122,16 +122,85 @@ static void interrupt_read(void) {
     reap(pid);
 }
 
-// Keep more address spaces live than either resident-root pool can hold.
+// 一个延时等待会同时在事件队列和睡眠队列登记。先等到超时，再用
+// 同一个 fd 重新订阅，检查可读事件不会被已撤出的等待者吞掉。
+static void wait_read(int fd, int expect_ready) {
+    CHECK(fd >= 0 && fd < 64);
+    unsigned long set = 1UL << fd;
+    Time limit = {0, 1000000};
+    CHECK(SYS(72, fd + 1, &set, 0, 0, expect_ready ? 0 : &limit, 0) == expect_ready);
+    CHECK(set == (expect_ready ? 1UL << fd : 0UL));
+}
+
+#ifdef __riscv
+static void shared_rebind(void) {
+    int first[2], second[2], ready[2];
+    PIPE(first, 0);
+    PIPE(second, 0);
+    PIPE(ready, 0);
+    // CLONE_FILES。子进程阻塞后，父进程把同一 fd 换到另一条管道。
+    i64 pid = SYS(220, 0x400 | 17, 0, 0, 0, 0, 0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        wait_read(first[0], 0);
+        CHECK(WRITE(ready[1], "r", 1) == 1);
+        CHECK(READ(first[0], block, 1) == 1 && block[0] == 'B');
+        quit(0);
+    }
+    CHECK(READ(ready[0], block, 1) == 1 && block[0] == 'r');
+    CHECK(SYS(24, second[0], first[0], 0, 0, 0, 0) == first[0]);
+    CHECK(WRITE(second[1], "B", 1) == 1);
+    reap(pid);
+    CLOSE(first[0]);
+    CLOSE(first[1]);
+    CLOSE(second[0]);
+    CLOSE(second[1]);
+    CLOSE(ready[0]);
+    CLOSE(ready[1]);
+}
+
+// fork 后由两个私有 fd 表同时等待同一读队列。一次写入应使两人
+// 都有机会取到各自的字节，不能只唤醒其中一人。
+static void shared_queue(void) {
+    int line[2], ready[2], reply[2];
+    i64 pids[2];
+    PIPE(line, 0);
+    PIPE(ready, 0);
+    PIPE(reply, 0);
+    for (int i = 0; i < 2; i++) {
+        pids[i] = FORK();
+        CHECK(pids[i] >= 0);
+        if (!pids[i]) {
+            CHECK(WRITE(ready[1], "r", 1) == 1);
+            CHECK(READ(line[0], block, 1) == 1);
+            CHECK(WRITE(reply[1], block, 1) == 1);
+            quit(0);
+        }
+    }
+    for (int i = 0; i < 2; i++) CHECK(READ(ready[0], block, 1) == 1);
+    CHECK(WRITE(line[1], "xy", 2) == 2);
+    for (int i = 0; i < 2; i++) CHECK(READ(reply[0], block + i, 1) == 1);
+    CHECK((block[0] == 'x' && block[1] == 'y') || (block[0] == 'y' && block[1] == 'x'));
+    for (int i = 0; i < 2; i++) {
+        reap(pids[i]);
+        CLOSE(line[i]);
+        CLOSE(ready[i]);
+        CLOSE(reply[i]);
+    }
+}
+#endif
+
+
 // Each reader has its own input and a private COW page at the same VA.
 // Commands are synchronous so the parent verifies both order and contents.
-static void rotate(void) {
-    enum { WORKERS = 12, ROUNDS = 8 };
-    int cmd[WORKERS][2], reply[2];
-    i64 pids[WORKERS];
+static void rotate(int workers, int mixed) {
+    enum { CAPACITY = 37, ROUNDS = 8 };
+    int cmd[CAPACITY][2], reply[2];
+    i64 pids[CAPACITY];
+    CHECK(workers > 0 && workers <= CAPACITY);
     PIPE(reply, 0);
     block[0] = 0x5e;
-    for (int i = 0; i < WORKERS; i++) {
+    for (int i = 0; i < workers; i++) {
         PIPE(cmd[i], 0);
         pids[i] = FORK();
         CHECK(pids[i] >= 0);
@@ -141,6 +210,7 @@ static void rotate(void) {
             CHECK(block[0] == 0x5e);
             block[0] = i + 1;
             for (int j = 0; j < ROUNDS; j++) {
+                if (mixed && ((i + j) & 1)) wait_read(cmd[i][0], 1);
                 CHECK(READ(cmd[i][0], block + 1, 1) == 1);
                 CHECK(block[0] == i + 1 && block[1] == j);
                 CHECK(WRITE(reply[1], block, 2) == 2);
@@ -153,14 +223,14 @@ static void rotate(void) {
     CLOSE(reply[1]);
     for (int j = 0; j < ROUNDS; j++) {
         unsigned char seq = j;
-        for (int k = 0; k < WORKERS; k++) {
-            int i = (5 * k + j) % WORKERS;
+        for (int k = 0; k < workers; k++) {
+            int i = (5 * k + j) % workers;
             CHECK(WRITE(cmd[i][1], &seq, 1) == 1);
             CHECK(READ(reply[0], block + 1, 2) == 2);
             CHECK(block[0] == 0x5e && block[1] == i + 1 && block[2] == j);
         }
     }
-    for (int i = 0; i < WORKERS; i++) {
+    for (int i = 0; i < workers; i++) {
         CLOSE(cmd[i][1]);
         reap(pids[i]);
     }
@@ -173,7 +243,15 @@ void _start(void) {
     SAY(ARCH " pipe atomicity, nonblocking, EOF and EPIPE passed\n");
     interrupt_read();
     SAY(ARCH " pipe signal and retry passed\n");
-    rotate();
+    rotate(12, 0);
+#ifdef __riscv
+    // 先超过 32 个临时根，再以新进程和同一虚拟地址重用槽位。
+    rotate(37, 1);
+    rotate(7, 1);
+    shared_rebind();
+    shared_queue();
+    SAY(ARCH " pipe mixed readers, shared fds and timeout passed\n");
+#endif
     SAY(ARCH " pipe root eviction and cleanup passed\n");
     for (int i = 0; i < 8; i++) exchange(i);
     SAY(ARCH " pipe isolation and remap checks passed\n");
