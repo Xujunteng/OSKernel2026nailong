@@ -9,6 +9,8 @@ use super::*;
 /// Only regular-file create and unlink can modify the namespace in a
 /// window. They cannot replace a directory on an already traversed path.
 pub(crate) struct PathWindow {
+    // 仅记录无外部持有者。打开文件前、换目录或进入新的调度窗口时失效。
+    no_holders: bool,
     prefix: [u8; 128],
     len: usize,
     dir: Option<Located>,
@@ -18,6 +20,7 @@ pub(crate) struct PathWindow {
 impl PathWindow {
     pub(crate) const fn new() -> Self {
         Self {
+            no_holders: false,
             prefix: [0; 128],
             len: 0,
             dir: None,
@@ -26,6 +29,7 @@ impl PathWindow {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.no_holders = false;
         self.dir = None;
         self.writable = false;
     }
@@ -91,7 +95,16 @@ impl PathWindow {
             }
             i += 8;
         }
-        self.prefix[i..self.len] == path[i..self.len]
+        // 尾端不足一字时允许与上一字重叠。上下界仍是已校验的前缀，
+        // 一字以内不访问路径开头之前的内容。
+        if i == self.len {
+            true
+        } else if self.len >= 8 {
+            let pos = self.len - 8;
+            self.prefix[pos..].first_chunk::<8>() == path[pos..].first_chunk::<8>()
+        } else {
+            self.prefix[..self.len] == path[..self.len]
+        }
     }
 
     #[inline(always)]
@@ -314,6 +327,42 @@ impl FileState {
         self.open_names[slot].set_parts(dir.inode, name);
     }
 
+    // 进入窗口时可能已有打开文件、正在执行的程序或挂载的设备。
+    // 任一 RAM 对象被占用时仍按 inode 逐一检查。窗口内只有 openat
+    // 会新增文件描述符，换进程、exec、ioctl 等操作一定结束窗口。
+    #[inline(never)]
+    fn no_ram_holders(&self) -> bool {
+        !self.proc.keeps_image(|ino| ino >= FIRST_INODE)
+            && !self.pipes.has_fifo(|ino| ino >= FIRST_INODE)
+            && !self.loops.uses_any(|ino| ino >= FIRST_INODE)
+            && !self.files[..self.open_end]
+                .iter()
+                .flatten()
+                .any(|f| f.object.inode().is_some_and(|ino| ino >= FIRST_INODE))
+    }
+
+    // 只处理已检查粘滞位、挂载点、监听和不可变标志的普通文件主目录项。
+    // 常规 collect 仍检查所有链接、映射和页引用，最后一次释放时才退还配额。
+    #[inline]
+    fn detach_regular(
+        &mut self,
+        parent: u32,
+        hit: ram::Found,
+        inode: u32,
+        now: (i64, u32),
+    ) -> Option<usize> {
+        let unlinked_parent = {
+            let mut ram = self.ram.borrow_mut();
+            ram.detach_found(hit).ok()?;
+            ram.touch_times(parent, true, true, Some(now));
+            ram.collect(inode).filter(|&p| ram.unlinked(p))
+        };
+        if let Some(p) = unlinked_parent {
+            self.collect(p);
+        }
+        Some(0)
+    }
+
     pub(crate) fn resident_path<U: User>(
         &mut self,
         window: &mut PathWindow,
@@ -332,6 +381,9 @@ impl FileState {
         }
         if !self.quiet_files() {
             return None;
+        }
+        if op == 56 {
+            window.no_holders = false;
         }
         let (dir, name) = window.parent(self, dirfd, path, !read_only)?;
         if read_only {
@@ -381,7 +433,16 @@ impl FileState {
         };
         self.check_sticky_owner(&dir.meta, uid).ok()?;
         self.check_unmounted(inode).ok()?;
-        self.detach_ram(dir.inode, name, inode, false, hit, Some(now))
+        let parent = dir.inode;
+        if !hit.entry.is_alias() {
+            if !window.no_holders {
+                window.no_holders = self.no_ram_holders();
+            }
+            if window.no_holders {
+                return self.detach_regular(parent, hit, inode, now);
+            }
+        }
+        self.detach_ram(parent, name, inode, false, hit, Some(now))
             .ok()
     }
 }

@@ -3830,6 +3830,145 @@ fn select_pipe_snapshot_ignores_unrelated_io_but_observes_hup_and_close() {
 }
 
 #[test]
+fn resident_unlink_rechecks_opens_across_reuse_and_dispatch() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(41).unwrap();
+    let cwd = -100isize as usize;
+    let mut paths = vfs::PathWindow::new();
+    macro_rules! change {
+        ($op:expr, $flags:expr, $name:expr) => {
+            files.resident_path::<HostUser>(
+                &mut paths,
+                $op,
+                [cwd, 0, $flags, 0o600, 0, 0],
+                $name,
+                (19, 2),
+            )
+        };
+    }
+    let name = "/tmp/keep";
+    HostUser::store(0, b"/tmp\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 256, 0, 0, 0]),
+        0
+    );
+    // 连续删除可复用同一父目录，随后两种 open 都会打破无持有者条件。
+    for leaf in ["/tmp/first", "/tmp/second", name] {
+        assert_eq!(change!(56, 0o302, leaf), Some(3));
+        assert_eq!(files.resident_close(3), Some(0));
+    }
+    for leaf in ["/tmp/first", "/tmp/second"] {
+        assert_eq!(change!(35, 0, leaf), Some(0));
+    }
+    for flags in [0, 0o302] {
+        assert_eq!(change!(56, flags, name), Some(3));
+        let inode = files.resident_stat(3).unwrap();
+        assert_eq!(change!(35, 0, name), Some(0));
+        assert_eq!(change!(56, 0, name), Some((-2isize) as usize));
+        assert_eq!(change!(56, 0o302, name), Some(4));
+        assert_eq!(&files.resident_stat(3).unwrap()[8..16], &inode[8..16]);
+        assert_ne!(&files.resident_stat(4).unwrap()[8..16], &inode[8..16]);
+        assert_eq!(files.resident_close(4), Some(0));
+        assert_eq!(files.resident_close(3), Some(0));
+        assert_eq!(change!(35, 0, name), Some(0));
+    }
+    // 另一个进程的文件表也必须计入。当前进程关闭后不能回收子进程的文件。
+    assert_eq!(change!(56, 0o302, name), Some(3));
+    HostUser::store(16, b"old").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 3, 0, 0, 0]),
+        3
+    );
+    files.fork_process(41, 42).unwrap();
+    assert_eq!(files.resident_close(3), Some(0));
+    paths.clear();
+    assert_eq!(change!(35, 0, name), Some(0));
+    assert_eq!(change!(56, 0o302, name), Some(3));
+    assert_eq!(files.resident_close(3), Some(0));
+    files.select_process(42).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [3, 64, 3, 0, 0, 0]),
+        3
+    );
+    USER.with_borrow(|u| assert_eq!(&u[64..67], b"old"));
+    files.exit_process(42);
+    files.select_process(41).unwrap();
+    paths.clear();
+    assert_eq!(change!(35, 0, name), Some(0));
+    files.exit_process(41);
+}
+
+#[test]
+fn resident_unlink_retains_pins_and_last_hard_link() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(32).unwrap();
+    let cwd = -100isize as usize;
+    let mut paths = vfs::PathWindow::new();
+    let leaf = "/tmp/name";
+    let alias = "/tmp/alias";
+    macro_rules! call {
+        ($id:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, $args)
+        };
+    }
+    macro_rules! unlink {
+        ($name:expr) => {
+            assert_eq!(
+                files.resident_path::<HostUser>(
+                    &mut paths,
+                    35,
+                    [cwd, 0, 0, 0, 0, 0],
+                    $name,
+                    (91, 7)
+                ),
+                Some(0)
+            )
+        };
+    }
+    HostUser::store(0, b"/tmp/name\0").unwrap();
+    HostUser::store(16, b"/tmp/alias\0").unwrap();
+    HostUser::store(32, b"abc").unwrap();
+    assert_eq!(call!(56, [cwd, 0, 0o302, 0o600, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 32, 3, 0, 0, 0]), 3);
+    assert_eq!(call!(37, [cwd, 0, cwd, 16, 0, 0]), 0);
+    assert_eq!(files.resident_close(3), Some(0));
+    unlink!(leaf);
+    assert_eq!(call!(56, [cwd, 16, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(63, [3, 64, 3, 0, 0, 0]), 3);
+    USER.with_borrow(|u| assert_eq!(&u[64..67], b"abc"));
+    assert_eq!(files.resident_close(3), Some(0));
+    paths.clear();
+    unlink!(alias);
+    // 最后一个名字和 fd 都消失后，映射持有的旧页仍不得复用。
+    assert_eq!(call!(56, [cwd, 0, 0o302, 0o600, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 32, 3, 0, 0, 0]), 3);
+    let pinned = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert_eq!(files.resident_close(3), Some(0));
+    paths.clear();
+    unlink!(leaf);
+    assert_eq!(call!(56, [cwd, 0, 0o302, 0o600, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 32, 3, 0, 0, 0]), 3);
+    let fresh = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert_ne!(fresh.address(), pinned.address());
+    files.release_file_page(fresh);
+    files.release_file_page(pinned);
+    assert_eq!(files.resident_close(3), Some(0));
+    paths.clear();
+    unlink!(leaf);
+    files.exit_process(32);
+}
+
+#[test]
 fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
     use vfs::User;
     let mut image = sample();
