@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+//! 为两种架构统一解码 wait 状态。先识别继续和停止事件，最后才区分正常退出
+//! 与信号终止。传给 waitid 的状态值取决于事件类型，不能直接返回原状态字。
 /// Decode the Linux wait status for waitid and SIGCHLD (si_code, si_status).
 pub(crate) fn decode(wait_status: i32) -> (i32, i32) {
     let sig = wait_status & 127;

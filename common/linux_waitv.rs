@@ -19,6 +19,8 @@ pub(crate) fn validate(
     Ok(count)
 }
 
+/// 调用方先用 `validate` 限定项数和时钟。这里只准备等待键，不修改等待队列。
+/// 数组下标是唤醒结果的一部分，即使多个地址解析到同一键也不能按键排序。
 pub(crate) fn collect<K>(
     base: usize,
     count: usize,

@@ -20,6 +20,10 @@ mod suite_process;
 #[cfg(feature = "la-suite")]
 pub(crate) use suite_process::TASKS as SUITE_TASKS;
 
+/// # Safety
+/// Invoke once on the boot hart before any image allocation. Pass the firmware
+/// DTB address unchanged. Its reserved slot and the memory it describes must
+/// satisfy the image pool’s boot-time ownership contract.
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn init_image_pool(dtb: usize) {
     unsafe { image_pool::init(dtb) };
@@ -72,6 +76,10 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
+/// # Safety
+/// Pin both disjoint, aligned pages for the full copy. The source must contain
+/// a full initialized page and the destination must be exclusively writable.
+/// The caller retains responsibility for page ownership and COW bookkeeping.
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
@@ -380,6 +388,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
     if let Some(sp) = initial_sp {
         #[cfg(feature = "la-suite")]
         suite_vm::start_image(&mapping);
+        // 权限表按映像池内的页号索引。段的虚拟起止地址决定页数，池内偏移
+        // 决定从哪里开始填写，虚拟段之间的空洞不能计入已打包的数据。
         for segment in mapping.segments() {
             let first = segment.offset / PAGE_SIZE;
             let pages = (segment.end - segment.start) / PAGE_SIZE;
@@ -454,6 +464,8 @@ fn populate_stack_page(page: *mut u8, flags: &mut u8) {
     }
 }
 
+// 先确认地址落在栈区，再将它换算到映像之后的权限槽。
+// 用户栈的起始虚拟地址与后备存储中的第零页并不对应。
 #[cfg(feature = "la-suite")]
 fn stack_access(va: usize) -> Option<u8> {
     if !stack_contains(va) {
@@ -918,6 +930,8 @@ pub(super) fn vfs_realtime() -> Option<(i64, u32)> {
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    // RAM 文件页也可能映射回用户空间。允许直接复制前需要确认用户缓冲区
+    // 独立于文件页，单凭用户虚拟地址不同无法推断两个物理范围不重叠。
     fn independent_ram_buffer(ptr: usize, len: usize, _store: bool) -> bool {
         suite_vm::independent_ram_buffer(ptr, len)
     }

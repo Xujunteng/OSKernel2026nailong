@@ -89,6 +89,8 @@ struct TextImage {
 }
 
 impl StackFrameAllocator {
+    /// 为第一位私有页持有者登记一次引用。页框号是物理编号，计数表从受管范围
+    /// 的首帧开始，分配和释放必须使用相同的相对下标。
     #[cfg(feature = "disk-suite")]
     fn alloc_private(&mut self) -> Option<PhysPageNum> {
         let ppn = self.alloc()?;
@@ -331,6 +333,8 @@ pub(super) fn make_private_writable(
         allocator.clear_text();
     }
     let start = allocator.start;
+    // 独占的私有页可以直接恢复写入。仍有其他引用时先完成新页分配和复制，
+    // 再减少原页计数。没有源页表示首次私有写入，不能沿用回收帧的旧字节。
     if let Some(ppn) = source
         && allocator.private_refs[ppn.0 - start] == 1
     {

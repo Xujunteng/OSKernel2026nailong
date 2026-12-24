@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
+//!
+//! 文件系统调用跨越三个阶段。先在当前任务的地址空间内检查参数，再持有 FILES
+//! 执行一次操作，最后释放借用并处理通知或休眠。等待返回后重新检查描述符和
+//! 用户缓冲区，不能把上一次尝试中的裸指针带到下一次调度。
 use super::vfs::{PipeReaders, PipeWake};
 use super::{
     DISK, ext4,
@@ -283,6 +287,8 @@ fn resident_tlb_slice(
     resident_tlb_fill(batch, slot, va_page, start, len, offset, access, need)
 }
 
+// 建立驻留调用所需的进程、线程、权限与地址空间上下文。连续调用只有在
+// 这些条件保持一致时才能复用缓存，同一个虚拟地址不能跨 token 直接沿用。
 /// Pre-select the active task, credentials, user page table token and fsize
 /// limit once before entering a single-hart resident batch.
 pub(crate) fn prepare_resident_batch(
@@ -575,6 +581,8 @@ fn resident_name<'a>(
     super::vfs::PathWindow::snapshot(bytes, src)
 }
 
+// 此层返回 None 表示留给其他系统调用分发器。它与文件层内部的阻塞重试
+// 语义不同，已处理的错误码和短传输也要作为本层最终结果返回。
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63 | 64)
         && let Some(value) = match args[2] {
@@ -683,6 +691,8 @@ pub(crate) fn resident_select(
     Some((ready, is_exec))
 }
 
+// 不同 ABI 把超时和临时信号掩码放在不同参数中。先规范化等待条件，
+// 再反复检查就绪项，避免一次无关唤醒把相对等待时间重新算满。
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
     let [nfds, r, w, e, time, sigarg] = args;
     let is_epoll = matches!(id, EPOLL_PWAIT | EPOLL_PWAIT2);
@@ -873,6 +883,8 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     files.begin_lazy_proc();
                 }
                 let mut result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                // 进程目录按需生成。快照过期时先更新再以原参数重做查询，
+                // 这条路径没有可等待的设备事件，不能把它挂到管道队列。
                 if files.take_needs_proc_retry() {
                     crate::task::disk_suite::usage::publish_proc_stats(files);
                     files.mark_proc_fresh();
@@ -962,6 +974,8 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     }
 }
 
+// 准备休眠前最后核对一次事件代次。若检查就绪状态之后已经发生变化，
+// 直接返回上层重新观察，避免错过刚到达的通知。
 fn park_file_waiter(
     generation: u64,
     deadline: Option<usize>,
@@ -1226,6 +1240,8 @@ pub(crate) fn clone_files(
     }
 }
 
+// 比较变更前后的管道代次，在释放 FILES 排他借用之后才通知等待者。
+// 被唤醒任务重新检查条件时也需要这份文件状态。
 fn update_files(op: impl FnOnce(&mut FileState)) {
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
@@ -1667,6 +1683,8 @@ pub(crate) fn resident_ram_write(
     }
 }
 
+// 按页裁剪每段长度，保留原请求的访问方向。连续的虚拟区间可能落在不同
+// 物理页上，写入用户页时还要记录是否触及可执行映射。
 #[allow(clippy::too_many_arguments)]
 fn push_resident_slices(
     batch: &mut ResidentBatch,

@@ -69,6 +69,8 @@ fn find_shell<R: ext4::ReadAt>(
     Ok(None)
 }
 
+/// 保留脚本所在目录及其可用的 shell。同名组可同时出现在两套运行库下，
+/// 不能按组名去重。已知组按 `ORDER` 排序，未列出的组仍保留在队尾。
 pub(crate) fn discover<R: ext4::ReadAt>(
     fs: &mut ext4::Ext4<'_, R>,
 ) -> Result<Vec<Script>, ext4::Error> {
@@ -101,6 +103,8 @@ pub(crate) fn discover<R: ext4::ReadAt>(
             true
         })?;
     }
+    // 预定顺序只影响已知组的优先级。新组共用末尾排序键，稳定排序保留
+    // 发现顺序，磁盘里同名但工作目录不同的脚本也各自保留。
     scripts.sort_by_key(|script| {
         ORDER
             .iter()

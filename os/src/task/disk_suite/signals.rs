@@ -873,6 +873,8 @@ fn replace_user_mask(address: usize, size: usize) -> Result<u64, isize> {
     Ok(core::mem::replace(&mut inner.signals.blocked, mask))
 }
 
+// 临时掩码只在这次等待期间生效。返回的旧值供正常完成或信号处理时恢复，
+// 空地址表示未请求替换，不能把它解释成要求解除所有屏蔽。
 /// The kernel ppoll ABI validates the sigset size only when a mask was supplied.
 pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>, isize> {
     if address == 0 {
@@ -1125,6 +1127,8 @@ pub(crate) fn resident_signal(cx: &mut TrapContext) -> Option<()> {
     Some(())
 }
 
+// sigreturn 恢复被打断程序的栈、寄存器和下一条指令位置。普通系统调用的
+// 返回流程会覆盖刚恢复的返回值寄存器，所以此入口不向分发器返回数值。
 pub(crate) fn sigreturn() -> ! {
     let ok = {
         let t = current_task().unwrap();

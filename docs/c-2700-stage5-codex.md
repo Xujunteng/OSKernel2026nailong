@@ -1,6 +1,6 @@
 # C 第五阶段 · feat/c-codex-fs-stage5
 
-共用 /home/xjt/OSKernel2026nailong，从 #65 ea9aeca 接续。账号和凭据独立在 #66 b4c2d4b，未合入本线。未合并 #61、#63、#64，未改赛事盘、脚本或预算。下文 VFS 指 os/src/disk/vfs.rs 及同名目录，宿主断言在 tests/ext4_host.rs。
+共用 $HOME/OSKernel2026nailong，从 #65 ea9aeca 接续。账号和凭据独立在 #66 b4c2d4b，未合入本线。未合并 #61、#63、#64，未改赛事盘、脚本或预算。下文 VFS 指 os/src/disk/vfs.rs 及同名目录，宿主断言在 tests/ext4_host.rs。
 
 ## A 接口核对
 

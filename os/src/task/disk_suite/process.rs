@@ -49,6 +49,7 @@ pub(crate) fn clone_process(id: usize, args: [usize; 6]) -> isize {
         | CLONE_PARENT_SETTID
         | CLONE_CHILD_CLEARTID
         | CLONE_CHILD_SETTID;
+    // 共享虚拟内存并不一定属于同一线程组。先检查整组标志，文件表是否共享另行判断。
     let thread = flags & THREAD_SHARING == THREAD_SHARING
         && matches!(flags & 0xff, 0 | SIGCHLD)
         && flags & !(THREAD_SHARING | CLONE_FS | CLONE_SYSVSEM | CLONE_DETACHED | supported | 0xff)

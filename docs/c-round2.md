@@ -87,9 +87,9 @@ RV 首条实际失败是 `dmesg` 调用 `klogctl` 返回 ENOSYS 116。背景任�
 在独立工作树执行以下命令。本机现有判分器在主仓库 `build/c-round2/judge`，路径可以按同一固定提交替换。正式环境使用固定工具链，并根据本届平台输入单独判分。
 
 ```sh
-rv=/home/xjt/images/pre-20250615/sdcard-rv.img
-la=/home/xjt/images/pre-20250615/sdcard-la.img
-judge=/home/xjt/OSKernel2026nailong/build/c-round2/judge
+rv=$HOME/images/pre-20250615/sdcard-rv.img
+la=$HOME/images/pre-20250615/sdcard-la.img
+judge=$HOME/OSKernel2026nailong/build/c-round2/judge
 out=$(mktemp -d /tmp/nailong-c-evidence-XXXXXX)
 export CARGO_NET_OFFLINE=true
 export SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin
@@ -156,4 +156,4 @@ QEMU="$out/qemu-rv-vtime.sh" python3 scripts/run_disk_suite.py \
 
 需要复现 #22 的基线时，先在 `/tmp` 下独立检出 `1037b2620069ad966e0d342a6dbff1f5c328d8fe`，重用已校验的 `inventory.json`。在该工作树先执行 `--arch rv --libc musl --group basic --case pipe --judge "$judge"`，另执行 `--arch rv --libc musl --group busybox --case busybox_testcode.sh --busybox-script --judge "$judge"`。两次分别指定新的 `--output`。判分 JSON 与原始 serial.log 一同留存。
 
-本机证据根目录为 `/home/xjt/OSKernel2026nailong/build/c-round2`。每组目录内保存带源码身份的 `result.json`、两架构 `serial.log`、单用例串口及生成清单。原盘 SHA-256 与独立 MBR 副本的第一分区 SHA-256 均已逐字节复核。
+本机证据根目录为 `$HOME/OSKernel2026nailong/build/c-round2`。每组目录内保存带源码身份的 `result.json`、两架构 `serial.log`、单用例串口及生成清单。原盘 SHA-256 与独立 MBR 副本的第一分区 SHA-256 均已逐字节复核。

@@ -82,6 +82,8 @@ impl Task {
         self.state.is_live() && self.signals.fatal(shared).is_some()
     }
 
+    /// 从一次向量等待中唤醒即退出整组等待。必须在覆盖旧状态前清掉键集合，
+    /// 防止任务下次阻塞时仍被上一次等待的地址命中。
     pub(super) fn make_ready(&mut self) {
         if matches!(self.state, State::Futex { .. }) {
             self.futex_vector = None;

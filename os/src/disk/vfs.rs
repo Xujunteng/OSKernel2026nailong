@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
+//!
+//! 路径解析确定本次查找的挂载点与节点。已打开的文件仍通过描述符表访问，
+//! 删除目录项不能使持有中的文件或映射失效。排查回收顺序时，先核对描述符
+//! 和映射保留的引用，再检查挂载回收与 RAM 页释放。
+//! 快速路径的 `None` 表示交还普通路径。已经完成的短读、短写需直接返回，
+//! 否则重试会重复推进偏移。
 #[path = "vfs/blocks.rs"]
 mod blocks;
 #[path = "vfs/cgroup.rs"]
@@ -96,7 +102,7 @@ mod ram;
 pub(crate) use ram::{fast_copy_bytes, fast_zero_bytes};
 
 /// Batch-scoped cache for a regular RAM file descriptor during a single
-/// non-blocking resident/inline syscall batch (no fd/mount/mmap/notify edits).
+/// non-blocking sequence. Invalidate on fd, mount, mapping or notification changes.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
 #[derive(Clone, Copy)]
 pub(crate) struct FastRamFd {
@@ -459,6 +465,9 @@ const EPROC_STALE: isize = -4095;
 const FD_WORDS: usize = MAX_FDS / 64;
 const _: () = assert!(FD_WORDS * 64 == MAX_FDS);
 
+/// 文件描述符按进程表编号。低位直接存放，高位按块分配。
+/// `used` 决定哪些编号被占用，`regular` 只记录已确认的普通文件。
+/// 同一个编号可被重新分配，查找提示不能代替占用检查。
 struct FdTable {
     // Lazily verified regular files, keyed by descriptor in this table.
     // regular_seek and O_PATH are stable for a published open file.
@@ -523,6 +532,8 @@ impl FdTable {
         Ok(())
     }
 
+    // 重新安装时先清掉旧编号的普通文件提示。即使新旧 fd 相等，
+    // 新对象也可能是管道或设备，不能沿用上一次的类型判断。
     fn set_reserved(&mut self, fd: usize, value: Fd) {
         *self.regular[fd >> 6].get_mut() &= !(1u64 << (fd & 63));
         self.used[fd >> 6] |= 1u64 << (fd & 63);
@@ -647,6 +658,8 @@ impl FdTable {
         }
     }
 
+    /// 复制表项和已分配的高位块。表项中的 slot 仍指向原打开描述，
+    /// 因此复制描述符表不会为每个 fd 创建独立的文件偏移。
     fn try_clone(&self) -> Result<Self> {
         let mut high = [const { None }; HIGH_FD_CHUNKS];
         for (dst, src) in high.iter_mut().zip(self.high.iter()) {
@@ -830,6 +843,8 @@ impl OpenLookup {
 
 // A reused slot can retain bytes beyond len. Compare only the live path.
 impl PartialEq for OpenName {
+    // 缓冲区可重复使用，名称末尾以 len 为界。比较整个数组会把上一次
+    // 更长的文件名残留也算进路径，破坏同一父目录内的命中条件。
     fn eq(&self, other: &Self) -> bool {
         self.parent == other.parent
             && self.len == other.len
@@ -1374,6 +1389,8 @@ impl FileState {
         Ok(())
     }
 
+    /// 按退出者的 PID 选择待清理的表。代收子进程时，当前活动表
+    /// 可能仍属于父进程，不能直接关闭当前表的文件。
     pub(crate) fn exit_process(&mut self, pid: usize) {
         if pid == 0 {
             return;
@@ -1492,6 +1509,8 @@ impl FileState {
         self.commit_exec_files(prepared);
     }
 
+    /// 先分离共享文件表，再处理本进程的 CLOEXEC 位。若先逐项关闭，
+    /// 仍在使用旧表的任务会看到本应只发生在新映像中的变化。
     /// Only called after the new image and stack have been validated.
     pub(crate) fn commit_exec_files(&mut self, prepared: ExecFiles) {
         self.detach_prepared(prepared);
@@ -1694,8 +1713,11 @@ impl FileState {
         self.pipes.generation
     }
 
-    /// None requires a scheduler retry with the original arguments. An errno
-    /// (including nonblocking EAGAIN) and partial vector transfers are final.
+    /// 返回值属于系统调用层。`Some` 是可交还用户态的结果，包含负错误码。
+    /// `None` 要求保留本次调用。先用 `take_needs_proc_retry` 判断是否需要
+    /// 刷新进程快照并立即重试，其余阻塞请求才交给相应等待机制。
+    /// 非阻塞调用的 EAGAIN 和向量传输的短计数都属于已完成的结果。
+    /// 重试时沿用原始参数，不能从用户寄存器中取已经改写的返回值。
     pub(crate) fn syscall_may_block<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -1796,6 +1818,8 @@ impl FileState {
             self.leases.push_signal(lease::SignalTarget::Tid(tid), 25); // SIGXFSZ
         }
         self.proc_fresh = true;
+        // 这里把内部重试原因与用户可见的 errno 分开。快照过期没有外部唤醒者，
+        // 若只返回 WouldBlock 而不保留刷新标记，调用方可能一直等不到事件。
         let completed = match result {
             Ok(value) => Some(value as isize),
             Err(IoError::Errno(EPROC_STALE)) => {
@@ -2081,6 +2105,8 @@ impl FileState {
         ))
     }
 
+    /// 从页对齐的文件偏移取得一个映射页。RAM 路径保留写权限信息，
+    /// 只读盘路径按本页实际文件长度检查短读，文件末页无需读满整个块。
     /// Take a reference to one file page without changing the open-file offset.
     /// The last partial page is zero-padded; whole pages beyond EOF cannot be
     /// installed by this eager pager. Historical EXT4 media stay read-only.
@@ -2253,6 +2279,8 @@ impl FileState {
         table.closed = table.closed.wrapping_add(1);
     }
 
+    // 中间空槽可被下一次分配复用，只有连续的空尾部才能缩短遍历上界。
+    // 不能移动仍在使用的槽来填洞，其他描述符保存的是槽号。
     fn retire_slot(&mut self, slot: usize) {
         self.files[slot] = None;
         while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
@@ -2261,6 +2289,8 @@ impl FileState {
         self.first_free_file = self.first_free_file.min(slot);
     }
 
+    // 关闭有两个时刻。先撤掉本表中的编号并处理与该编号关联的等待，
+    // 再放下打开描述的引用。dup 或共享表仍可能让端点继续存活。
     fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
         let id = self.table_id();
@@ -2280,6 +2310,8 @@ impl FileState {
         Ok(())
     }
 
+    // 只有最后一份引用消失时才处理底层对象。这里收到的是打开描述槽号，
+    // 不必再从已清除、甚至已复用的 fd 反查对象。
     /// Queued SCM_RIGHTS hold open descriptions without occupying an fd.
     fn release_reference(&mut self, slot: usize) {
         let file = self.files[slot].as_mut().expect("open description");
@@ -2419,6 +2451,8 @@ impl FileState {
         Ok(0)
     }
 
+    // 目标表项单独保存 CLOEXEC，引用计数和当前位置归源 slot 所有。
+    // 定位写入不推进共享位置，顺序读写的进度则会被两个 fd 同时观察到。
     fn dup<U: User>(
         &mut self,
         fd: usize,
@@ -2453,6 +2487,8 @@ impl FileState {
         Ok(target)
     }
 
+    // 成对创建时同时检查两个编号和两个打开描述槽。高位表的扩容也可能失败，
+    // 先完成预留可避免把只有一端可用的管道或套接字对交给调用方。
     fn next_fd_pair<U: User>(&mut self) -> Result<[usize; 2]> {
         let first = self.next_fd::<U>(0)?;
         let second = self.next_fd::<U>(first + 1)?;
@@ -2959,6 +2995,8 @@ impl FileState {
     }
 
     // Walk the attachment graph separately from the backend dentry lookup.
+    // 处理 .. 时要同时跟踪挂载实例和目录节点。在挂载根处先识别被覆盖的
+    // 目录，已分离的挂载不能再借旧的覆盖关系走回原命名空间。
     fn walk<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -3359,6 +3397,8 @@ impl FileState {
         Ok((meta, identity))
     }
 
+    // inode 编号只在所属文件系统内唯一。跨挂载检查执行文件与写入目标
+    // 是否相同时，单独比较编号会把两个卷上无关的文件当成同一对象。
     fn file_object_id(&self, inode: u32) -> FileObjectId {
         FileObjectId {
             fs_id: self.filesystem_id(inode),
@@ -3386,6 +3426,8 @@ impl FileState {
             || (a_upper.is_some() && a_upper == b_upper)
     }
 
+    /// 执行中的文件可能经合并视图或其上层路径再次被打开。检查写入冲突时
+    /// 需同时考虑两种对象身份，单看当前路径会遗漏另一种访问方式。
     pub(super) fn check_exec_write_access(&self, inode: u32) -> Result<()> {
         let target = self.file_object_id(inode);
         let target_upper = self.overlay_upper_object_id(inode);
@@ -3503,6 +3545,8 @@ impl FileState {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
+            // 根目录与 BENEATH 锚点对 .. 的处理不同。到达根目录时停留在原处，
+            // 试图越过锚点则返回错误。两者相同时仍要检查锚点约束。
             let meta =
                 if name == b".." && (parent == root_inode || beneath && parent == options.anchor) {
                     if beneath && parent == options.anchor {
@@ -3687,6 +3731,8 @@ impl FileState {
                 }
                 let rest = len - end;
                 let mut target = [0; MAX_PATH];
+                // 展开符号链接时保留还没走过的路径后缀。先从总长度上限里扣掉后缀，
+                // 再读取目标，避免单独看都合法的两段拼起来超过路径上限。
                 let size = self.link_target(fs, meta.meta, &mut target[..MAX_PATH - rest])?;
                 let expanded = if let Some(ref mut expanded) = pending {
                     expanded.copy_within(end..len, size);
@@ -4263,6 +4309,8 @@ impl FileState {
         self.check_sticky(parent_meta, meta)?;
         self.check_unmounted(meta.inode)?;
         if fat::contains(meta.inode) {
+            // 这里删除的是 FAT 目录中的名字。如果仍有人打开该节点，后端还要
+            // 为现有描述符保留数据，最后一次关闭再完成回收。
             let keep = self.files[..self.open_end]
                 .iter()
                 .flatten()
@@ -4663,6 +4711,8 @@ impl FileState {
         self.open_impl::<U, R>(fs, dirfd, pointer, flags, mode, 0, tid)
     }
 
+    // 先按用户提供的结构长度读取 open_how，再把解析约束带入路径查找。
+    // 路径约束影响每一步遍历，不能等最终 inode 确定后再反推经过的目录。
     fn openat2<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -5190,6 +5240,8 @@ impl FileState {
         Ok(inode)
     }
 
+    // 创建打开描述时保留解析结果中的挂载实例。后续针对已打开文件的检查
+    // 依赖本次打开所在的视图，即使同一节点也能从其他挂载点到达。
     fn install_open_node(
         &mut self,
         fd: usize,
@@ -5716,6 +5768,8 @@ impl FileState {
         Ok(Some(moved))
     }
 
+    // 这里缓存的是一批连续调用中稳定的对象信息。准入失败只说明需要完整
+    // 文件路径处理，不能据此报告文件不存在或访问被拒绝。
     /// Check the open description and notification state once per batch.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     fn populate_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
@@ -5775,6 +5829,8 @@ impl FileState {
         Ok(true)
     }
 
+    // 命中只比较编号。调用方一旦允许关闭、替换表项或修改映射等操作，
+    // 必须先结束当前批次或清掉提示，再次从表中确认对象及权限。
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[inline]
     fn ensure_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
@@ -5937,6 +5993,8 @@ impl FileState {
             Some(v) => v as u64,
             None => self.files[slot].as_ref().expect("open description").offset,
         };
+        // 向量共用一次起始位置。写入额度不足时在复制第一段前交还普通路径，
+        // 否则普通路径若从头重试会写入两次。显式给定 offset 时不回写共享位置。
         if write {
             if total_req as u64 > (fsize_limit as u64).saturating_sub(base_pos) {
                 return Ok(None);
@@ -6043,6 +6101,9 @@ impl FileState {
         Some((cache.fd, core::ptr::addr_of_mut!(file.offset)))
     }
 
+    /// # Safety
+    /// Keep `dst` writable for `len` bytes and disjoint from the RAM file pool
+    /// through the entire read, including the timestamp callback.
     #[cfg(test)]
     pub(crate) unsafe fn try_ram_read_raw(
         &mut self,
@@ -6057,6 +6118,9 @@ impl FileState {
         unsafe { self.fast_ram_read_raw(&mut cache, fd, dst, len, offset, timestamp) }
     }
 
+    /// # Safety
+    /// Keep `src` readable and initialized for `len` bytes, disjoint from every
+    /// RAM page the write may change. Do not invalidate it in the callback.
     #[cfg(test)]
     pub(crate) unsafe fn try_ram_write_raw(
         &mut self,
@@ -6072,6 +6136,10 @@ impl FileState {
         unsafe { self.fast_ram_write_raw(&mut cache, fd, src, len, offset, fsize_limit, timestamp) }
     }
 
+    /// # Safety
+    /// Pin each nonempty slice through the operation. File writes consume initialized
+    /// source bytes, file reads need writable destinations. User buffers must not
+    /// alias the RAM file pool or the slice descriptors.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn try_ram_vector_raw(
@@ -6487,6 +6555,8 @@ impl FileState {
         Ok(count)
     }
 
+    // 写入合并视图时，真正接收数据的可能是新建的上层文件。应先完成
+    // 写入目标的选择，后面的传输才使用与目标一致的节点和存储后端。
     fn transfer_file<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -7630,6 +7700,8 @@ fn with_user_path<U: User, T, E: From<isize>>(
     }
 }
 
+// 读取一项 64 位 iovec 只验证了描述符本身和长度表示范围。
+// 负载指针是否可读或可写还取决于传输方向和实际触及的用户页。
 fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
     let mut entry = [0; 16];
     U::load(address, &mut entry)?;

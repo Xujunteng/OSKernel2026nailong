@@ -101,6 +101,8 @@ impl Ids {
         Ok(())
     }
 
+    // 三个候选值一律对照调用前的身份集合。若逐项写回再检查下一项，
+    // 前一步刚设置的值就会错误地改变后续判断所依据的集合。
     fn set_res(&mut self, ids: [u32; 3], privileged: bool) -> Result<(), isize> {
         let old = self.values();
         if !privileged && ids.iter().any(|i| *i != UNCHANGED && !old.contains(i)) {

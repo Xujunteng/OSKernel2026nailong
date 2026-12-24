@@ -535,6 +535,8 @@ fn tcp_transition() {
 
 // Keep one pair backpressured while a second stream exchanges bytes.
 // No write readiness may be inferred solely from activity on another fd.
+// 让一对连接先遇到发送背压，再观察另一对连接。这样能区分单条连接
+// 的缓冲区耗尽与整个监听端停止收发。
 fn tcp_progress() {
     let listener = socket(SOCK_STREAM);
     expect(addr_call(200, listener, 23239), 0, 151);
@@ -924,6 +926,8 @@ fn tcp_burst() {
 // The connected receiver and wildcard peer receiver share one local port.
 // Queue both packets, then read in the opposite order. MSG_DONTWAIT detects
 // lost peer demultiplexing without letting the probe hang.
+// 同一端口存在多个候选接收者。先按对端选择接收者，再核对它的容量，
+// 否则无关套接字的缓冲区也会限制这次发送。
 fn udp_peer_routing() {
     let a = socket(SOCK_DGRAM);
     let b = socket(SOCK_DGRAM);
@@ -1308,6 +1312,8 @@ fn select_reuse() {
     if mask != 0 || timeout != [0; 2] {
         finish(234);
     }
+    // 子进程共享描述符表，在父进程等待期间用 dup3 替换 rx。父进程醒来后
+    // 必须重新解析这个编号，最终读回的内容用来确认就绪的是替换后的对象。
     let child = sys(220, [17 | 0x400, 0, 0, 0, 0, 0]); // CLONE_FILES
     if child < 0 {
         finish(235);

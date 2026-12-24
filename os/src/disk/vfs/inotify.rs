@@ -127,6 +127,8 @@ impl Instance {
         queue: VecDeque::new(),
     };
 
+    // 仅合并队尾相邻的同一事件。跨越其他事件去重会抹去中间状态变化，
+    // 溢出记录还需要自己的处理，提醒读取者队列已无法完整还原目录变化。
     fn push_event(&mut self, event: Event) -> bool {
         if event.mask != IN_Q_OVERFLOW && self.queue.back().is_some_and(|back| *back == event) {
             return false;

@@ -454,6 +454,8 @@ impl FileState {
         Ok((Some(out_count), has_network))
     }
 
+    // 一次调用只扫描当前就绪状态。即使没有可返回事件，也要校验事件容量与
+    // 相应 ABI 的超时参数，阻塞和唤醒由架构侧的等待循环负责。
     pub(super) fn epoll_wait_nonblock<U: User>(
         &self,
         epfd: usize,

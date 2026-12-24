@@ -40,6 +40,8 @@ impl WaitQueue {
 }
 
 impl<W> WaitQueue<W> {
+    /// 在准备休眠时再次检查截止时间和等待条件。唤醒仅表示状态可能变化，
+    /// 调用方恢复执行后仍需核对目标对象和就绪条件，不能直接视为操作成功。
     pub(crate) fn park_with_interest(
         &self,
         interest: W,

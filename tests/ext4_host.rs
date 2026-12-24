@@ -1,4 +1,9 @@
 //! Synthetic layouts test parser failure boundaries independently of QEMU.
+//!
+//! 本文件同时覆盖盘上格式和 VFS 语义。读盘测试直接改 `sample` 的字节，
+//! 系统调用测试用 `HostUser` 模拟用户缓冲区，`FILES` 串行保护共享状态。
+//! 定位回归时先查具体操作名，再核对断言观察的是路径、打开文件还是映射。
+//! 涉及重挂载的用例还要区分内存里立即可见的数据和重新打开镜像后读到的数据。
 extern crate alloc;
 
 #[macro_export]
@@ -196,6 +201,8 @@ fn range_reads_across_a_block_and_reports_eof() {
     assert_eq!(fs.read_file_at(file.inode, u64::MAX, &mut out), Ok(0));
 }
 
+// 把 extent 从 inode 内移到独立叶块，让测试必须走索引。逻辑空洞应读出零，
+// 只有到文件末尾才应返回短读。
 #[test]
 fn external_extent_node_and_sparse_file() {
     let mut image = sample();
@@ -556,6 +563,8 @@ fn copy_file_range_advances_each_offset_and_updates_target_times() {
     });
 }
 
+// 先固定源页和目标页再复制。重新打开文件只能检验最终字节，保留旧映射
+// 才能检查复制是否绕过了仍在使用的目标页。
 #[test]
 fn copy_file_range_crosses_sparse_pages_and_updates_live_mappings() {
     use vfs::User;
@@ -904,6 +913,8 @@ fn live_images_block_writes_through_aliases_until_last_exit_or_exec() {
     assert_eq!(sys!(57, 3, 0, 0, 0), 0);
 }
 
+// fork 后先关闭一方的写描述符。另一方仍能写入时，执行检查必须继续拒绝，
+// 否则按单个进程统计写者也可能通过这个测试。
 #[test]
 fn execution_waits_for_the_last_writable_description_across_fork() {
     use vfs::User;
@@ -1226,6 +1237,8 @@ fn successful_exec_closes_only_the_callers_flagged_descriptors() {
     );
 }
 
+// 这里同时检验两种共享范围。读操作推进同一个打开文件的偏移，
+// FD_CLOEXEC 则保存在各自的描述符槽中。
 #[test]
 fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     use vfs::User;
@@ -2304,6 +2317,8 @@ fn rename_preserves_open_files_cwd_and_lower_namespace() {
     USER.with_borrow(|user| assert_eq!(&user[128..141], b"/moved/child\0"));
 }
 
+// 空管道暂时没有数据与所有写端都已关闭，读者看到的结果不同。
+// 保留一个写端副本，才能检查关闭原 fd 时是否过早产生 EOF。
 #[test]
 fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
     use vfs::User;
@@ -3412,6 +3427,8 @@ fn sparse_file_offsets_and_short_writes_preserve_pages_on_enospc() {
         call(62, [3, LARGE + 2 * PAGE - 1, 0, 0, 0, 0]),
         (LARGE + 2 * PAGE - 1) as isize
     );
+    // 从页尾写三个字节时只有第一个能落盘。先返回已写长度并推进偏移，
+    // 下一次写入毫无进展时才返回 ENOSPC。
     assert_eq!(call(64, [3, 32, 3, 0, 0, 0]), 1);
     assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), (LARGE + 2 * PAGE) as isize);
     assert_eq!(call(64, [3, 32, 3, 0, 0, 0]), -28);
@@ -4220,6 +4237,8 @@ fn pipe_page_transfers_validate_before_publishing_and_preserve_fallbacks() {
     assert_eq!(call!(57, 4, 0, 0), 0);
 }
 
+// 复用同一个 fd 数值，检查旧管道通知是否还会误投给新对象。
+// 只做 dup 和 close 无法区分按编号追踪与按打开文件追踪。
 #[test]
 fn pipe_notification_tracks_owners_across_dup_close_and_reuse() {
     use vfs::{SignalTarget, User};
@@ -6347,6 +6366,8 @@ fn attribute_ownership() {
     USER.with_borrow(|m| assert_eq!(&m[272..276], &0o100755u32.to_le_bytes()));
 }
 
+// 用不同内容标记各个小文件。仅核对文件数量和长度，发现不了槽位复用
+// 或跨 slab 分配后两个文件意外指向同一份数据的情况。
 #[test]
 fn ram_many_small_files_keep_contents_across_reuse_and_slab_boundaries() {
     use vfs::User;
@@ -7870,6 +7891,8 @@ fn overlayfs_merged_directories_lookup_getdents_symlinks_and_chdir() {
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
 
+// 分开观察合并路径、原下层文件与复制前打开的只读描述符。修改必须
+// 在合并视图可见，同时保留下层原件和合并视图中的逻辑 inode。
 #[test]
 fn overlayfs_regular_file_copy_up_preserves_lower_and_handles_enospc() {
     use vfs::User;
@@ -10180,6 +10203,8 @@ fn stage51_mount_views() {
     });
 }
 
+// 逐步撤销父子进程、描述符和映射持有的引用。每一步都读资源计数，
+// 这样能区分过早释放和最后一个引用消失后仍未回收。
 #[test]
 fn stage52_mount_lifetime() {
     use vfs::User;
@@ -12156,6 +12181,8 @@ fn stage4a_ext2_format_recognition_and_readonly_access() {
     );
 }
 
+// 重新挂载用来验证变更已写回镜像。再让 e2fsck 独立检查元数据，
+// 避免同一套读写实现对磁盘布局的相同误解掩盖错误。
 #[test]
 fn stage4b_ext2_writable_files_truncate_remount_and_e2fsck() {
     use std::process::Command;
@@ -14437,6 +14464,8 @@ fn plain_ram_writes_keep_dup_offsets_and_defer_special_cases() {
     );
 }
 
+// 文件长度落在第二页中间，因而一次测试能覆盖三种边界。最后半页
+// 扩容时需要清零，越过整页的访问应失败，已有映射还要经受路径删除。
 #[test]
 fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     use vfs::User;
@@ -14552,6 +14581,8 @@ fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     f.release_mapping(&map_b);
 }
 
+// 目标缓冲区先填非零值，以便同时检查两件事。请求范围内的空洞必须
+// 真的写入零，范围外的哨兵字节必须保持原值。
 #[test]
 fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     use vfs::User;

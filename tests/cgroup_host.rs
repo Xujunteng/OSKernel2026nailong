@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Exercise the actual syscall dispatch and lifecycle tables on a synthetic EXT4.
+//!
+//! 按挂载、持有引用、分离、释放的顺序看资源计数。目录消失只能说明
+//! 路径不可达，循环设备或子进程仍可能持有后端。
 use super::{Ext4, FILES, HostUser, Image, USER, linux_credentials::Credentials, sample, vfs};
 use vfs::User;
 
@@ -482,6 +485,8 @@ fn legacy_notify_is_inherited_at_creation_and_rejects_invalid_writes() {
     });
 }
 
+// 连续使用同一环境提交非法选项，随后再创建合法层级。失败路径遗留的
+// 名字或层级槽会影响后续创建，即使每次错误码都正确。
 #[test]
 fn named_mount_validation_leaves_no_partial_hierarchy() {
     run(|t| {
@@ -731,6 +736,8 @@ fn lazy_unmount_32_rounds_remount_fork_mmap_and_bind_aliases() {
     });
 }
 
+// 两个分离挂载的最后一个引用来源不同。关闭普通文件可回收其中一个，
+// 另一个要等到 loop 设备解除绑定。
 #[test]
 fn reap_detached_skips_loop_pinned_mount_and_reclaims_on_loop_clear() {
     run(|t| {
@@ -1372,6 +1379,8 @@ fn child_joins_only_a_delegated_unified_directory_before_first_run() {
     });
 }
 
+// 父进程退出后仍由后代使用临时挂载。分别检查中途可用性与末次退出
+// 后的资源计数，防止只验证清理结果而漏掉提前回收。
 #[test]
 fn supervised_scratch_survives_parent_and_reclaims_abandoned_loop_on_last_exit() {
     static VM: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(

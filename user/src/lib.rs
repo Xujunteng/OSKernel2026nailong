@@ -23,13 +23,19 @@ static mut HEAP_SPACE: [u8; USER_HEAP_SIZE] = [0; USER_HEAP_SIZE];
 #[global_allocator]
 static HEAP: LockedHeap = LockedHeap::empty();
 
+/// 教学程序的链接入口。先初始化静态堆，再调用应用提供的 `main`，
+/// 把返回值作为进程退出码交给内核。比赛盘程序使用各自的运行库入口。
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
 pub extern "C" fn _start() -> ! {
+    // SAFETY: The entry point runs once before user allocation. HEAP_SPACE is
+    // reserved for this allocator and remains live until the process exits.
     unsafe {
         HEAP.lock()
             .init(addr_of_mut!(HEAP_SPACE) as usize, USER_HEAP_SIZE);
     }
+    // SAFETY: The linked application supplies the entry symbol declared above.
+    // The heap is initialized and no previous invocation of main is active.
     unsafe {
         exit(main());
     }

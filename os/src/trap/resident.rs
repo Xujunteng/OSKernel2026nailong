@@ -197,6 +197,7 @@ fn handle_inner(cx: &mut TrapContext, now_ticks: usize) -> usize {
     // An interrupted store can have any a7, including SYS_lseek or SYS_write.
     // Do not dispatch it or overwrite a0, even when resolution fails.
     if matches!(super::scause::read().cause(), super::Trap::Exception(15)) {
+        // 此处只修复映射，用户写指令尚未完成。返回 RETRY_STORE 让汇编刷新地址翻译并重试原 PC。
         return if crate::disk::resident_zero_store(super::stval::read()) {
             super::RETRY_STORE
         } else {

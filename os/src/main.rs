@@ -232,6 +232,8 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         println!("[disk] sample read failed: {:?}", error);
         sbi::shutdown(true);
     }
+    // 比赛配置从这里转入盘内用例调度。下方 run_default 只在未启用
+    // disk-suite 时编译，排查正式镜像的脚本入口应沿前一条路径。
     #[cfg(feature = "disk-suite")]
     task::disk_suite::run();
     #[cfg(not(feature = "disk-suite"))]
