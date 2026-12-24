@@ -1178,6 +1178,8 @@ impl FileState {
         self.overlay_check_writable(parent)?;
         let mount_id = self.overlay.borrow().node(parent)?.mount_id;
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        // 为新文件腾出名字之前先记下白化项。创建上层对象和分配合并节点
+        // 都可能失败，两条失败路径都要尝试恢复遮挡，避免下层同名项重新可见。
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
         let created = if ext2::contains(parent_upper) {
             let create_res = self.ext2_mount.borrow_mut().create_file(

@@ -3233,6 +3233,8 @@ impl Ram {
                 unsafe { fast_zero_bytes(page.as_mut_ptr().add(end), BLOCK - end) };
             });
         }
+        // 文件大小和时间戳依据实际完成量更新。请求长度可能跨越多个用户片段，
+        // 分配中途停止时不能把尚未复制的部分一起计入文件。
         if total != 0 {
             let node = &mut self.nodes[index];
             node.size = node.size.max(base_off + total);
@@ -3749,6 +3751,8 @@ impl Ram {
         ) {
             let pages = start / BLOCK..end.div_ceil(BLOCK);
             let node = &self.nodes[index];
+            // 区间按页向外取整，但配额只收取缺少的页。利用有序索引计算已有页数，
+            // 否则重复预分配同一段也会耗尽挂载额度。
             let begin = node
                 .pages
                 .partition_point(|page| page.logical < pages.start);
@@ -3829,6 +3833,8 @@ impl Ram {
                             invalidation = Some((node.mapping_id, first_full * BLOCK));
                         }
                     }
+                    // 逻辑预留与实际占用的页分开计数。打洞只退还完整覆盖的预留页，
+                    // 退还数量还受该节点剩余预留量限制。
                     let punched_logical = (last_full - first_full).min(node.logical_reserved_pages);
                     if punched_logical != 0 {
                         node.logical_reserved_pages -= punched_logical;

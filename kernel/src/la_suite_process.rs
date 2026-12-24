@@ -678,7 +678,7 @@ impl Task {
         }
     }
 
-    // 一次正常完成只在这里推进一条指令。阻塞后需要重试时保留原 PC 与参数，
+    // 在这条完成路径上，写回结果并跳过 syscall 指令。阻塞重试要保留原 PC 和参数，
     // 成功替换映像时则由新 ELF 入口决定下一条指令。
     fn complete_syscall(&mut self, value: isize) {
         self.wait_pgid = None;
@@ -3132,6 +3132,8 @@ pub(super) fn run(
                 }
                 214 | 215 | 222 | 226..=229 | 233 => {
                     let result = suite_vm::syscall(id, args, space, fs);
+                    // 共享文件的打洞会改变其他地址空间下一次应读到的内容。即使当前任务
+                    // 没有命中那些映射，恢复休眠任务时也不能直接沿用之前保存的页表。
                     if id == 233 && args[2] as i32 == 9 {
                         // MADV_REMOVE can affect aliases in parked address spaces.
                         tasks.parked.fill(None);
@@ -3178,6 +3180,8 @@ pub(super) fn run(
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
+                    // exec 只给调用者安装新映像。还有任务共用原地址空间时必须先找空槽，
+                    // 否则装载新程序会覆盖其他任务仍在运行的代码和栈。
                     let vm = if tasks.other_vm_user(active) {
                         match tasks.vacant_vm(active) {
                             Ok(slot) => slot,

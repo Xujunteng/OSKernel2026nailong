@@ -106,6 +106,8 @@ fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
     #[cfg(feature = "disk-suite")]
     let priority = task_inner.scheduling.priority;
     let user_token = task_inner.get_user_token();
+    // 保留切换例程需要的上下文地址，先归还任务内部借用。任务运行后
+    // 可能立即陷入并再次访问同一任务或处理器，切换不能跨越这两处借用。
     drop(task_inner);
     #[cfg(feature = "disk-suite")]
     {

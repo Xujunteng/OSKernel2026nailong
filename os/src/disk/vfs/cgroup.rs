@@ -944,6 +944,8 @@ impl FileState {
         };
         let h = dest.hierarchy;
         let slot = h.slot();
+        // 目标任务决定从哪个组迁出，打开控制文件时保存的凭据决定迁移权限。
+        // 描述符可以传递，因此不能直接以本次 write 调用者代替打开者。
         let source = target.groups[slot];
         let caller = &opener.credentials;
         if h.unified() {

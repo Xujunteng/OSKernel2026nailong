@@ -65,6 +65,8 @@ impl SocketFile {
                 .try_reserve_exact(args[1].min(1024))
                 .map_err(|_| -12isize)?;
         }
+        // 批内每条消息都按非阻塞方式尝试，等待策略留给批处理结果决定。
+        // 流式短写会结束本批，已送出的数据报则要随完成数量一起交给上层。
         let result = super::socket_io::send_batch::<U>(args, |ptr, flags| {
             let requested = Message::stream_send_len::<U>(ptr, self.kind == Kind::Stream)?;
             match self.transfer::<U>(211, [ptr, flags, 0, 0, 0], status | O_NONBLOCK)? {

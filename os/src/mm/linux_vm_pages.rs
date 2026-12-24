@@ -771,6 +771,8 @@ impl GuestVm {
                 previous = Some(table);
             }
         }
+        // 子进程的区间表已经应用继承策略，先按它过滤父进程的驻留页。
+        // 文件页还要继承映射引用，单独复制页表项无法维持文件页的生命周期。
         for parent in &self.pages.entries {
             let Some(prot) = layout.page_prot(parent.addr) else {
                 continue; // MADV_DONTFORK

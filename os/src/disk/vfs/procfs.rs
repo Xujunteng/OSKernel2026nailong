@@ -623,6 +623,8 @@ impl Processes {
         current_pid: u32,
         has_table_pid: impl Fn(u32) -> bool,
     ) -> Result<u32> {
+        // 目录查询可能早于下一次进程快照刷新。这里还接受调用者从活动表
+        // 确认的 PID，数字目录和 self 采用同一判断。
         let live_pid = |pid: u32| self.has_pid(pid) || has_table_pid(pid);
         if parent == ROOT {
             return match name {

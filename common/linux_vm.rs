@@ -543,6 +543,8 @@ impl VmLayout {
                 return high;
             }
         }
+        // 先给区间元数据预留容量，再请求架构后端建立映射。后端返回成功后
+        // 才标记已占用的页并更新搜索起点，失败不能凭空占掉一个地址区间。
         if let Err(error) = self.ensure_metadata(start + count) {
             return error;
         }

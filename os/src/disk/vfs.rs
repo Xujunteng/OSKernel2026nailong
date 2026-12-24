@@ -3541,6 +3541,8 @@ impl FileState {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
+            // 根目录与 BENEATH 锚点对 .. 的处理不同。到达根目录时停留在原处，
+            // 试图越过锚点则返回错误。两者相同时仍要检查锚点约束。
             let meta =
                 if name == b".." && (parent == root_inode || beneath && parent == options.anchor) {
                     if beneath && parent == options.anchor {
@@ -3725,6 +3727,8 @@ impl FileState {
                 }
                 let rest = len - end;
                 let mut target = [0; MAX_PATH];
+                // 展开符号链接时保留还没走过的路径后缀。先从总长度上限里扣掉后缀，
+                // 再读取目标，避免单独看都合法的两段拼起来超过路径上限。
                 let size = self.link_target(fs, meta.meta, &mut target[..MAX_PATH - rest])?;
                 let expanded = if let Some(ref mut expanded) = pending {
                     expanded.copy_within(end..len, size);
@@ -4301,6 +4305,8 @@ impl FileState {
         self.check_sticky(parent_meta, meta)?;
         self.check_unmounted(meta.inode)?;
         if fat::contains(meta.inode) {
+            // 这里删除的是 FAT 目录中的名字。如果仍有人打开该节点，后端还要
+            // 为现有描述符保留数据，最后一次关闭再完成回收。
             let keep = self.files[..self.open_end]
                 .iter()
                 .flatten()

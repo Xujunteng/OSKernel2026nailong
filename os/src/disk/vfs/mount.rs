@@ -1525,6 +1525,8 @@ impl FileState {
         if !dst.is_directory() && (!dst.is_file() || name.len == 0) {
             return Err(EINVAL);
         }
+        // 接收传播的挂载实例也要分配编号。先在局部变量中推进编号，收集完
+        // 接收点并预留空间后再修改原挂载树，避免只移动了源端。
         let mut next_id = self.next_mount_id;
         let mut next_pg = self.next_peer_group;
         let promoted_pg = if dst_inst.is_shared() && current.peer_group == 0 {

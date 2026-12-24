@@ -509,6 +509,8 @@ fn decode(
             return Err("ELF exceeds first-case memory limit");
         }
         highest = highest.max(end_page);
+        // 入口必须指向可执行段中实际来自文件的字节。用 filesz 检查上界，
+        // 如果改用 memsz，段尾只靠补零形成的区域也会被当成程序入口。
         executable_entry |= seg.flags & 1 != 0
             && entry >= seg.vaddr
             && entry < seg.vaddr + seg.filesz

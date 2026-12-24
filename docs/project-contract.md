@@ -6,6 +6,35 @@
 
 设计正文、AI 使用记录和分工汇入[同一份报告](design.md)。历史资料保留原始实验条件，按[技术索引](README.md)查阅。
 
+## 源码阅读与修改约定
+
+### 从现象定位实现与测试
+
+大文件用函数名定位。下表的测试列给出可直接搜索的符号，便于在同一版本里核对实现和断言。
+
+| 需要解释的现象 | 从哪里开始读 | 如何核对 |
+| --- | --- | --- |
+| `dup` 后两个 fd 共享偏移，却能分别设置 `FD_CLOEXEC` | [vfs.rs](../os/src/disk/vfs.rs) 的 `FdTable`、`try_clone`、`close_on_exec`。沿表项的 `slot` 找到打开文件，看偏移和关闭标志各存在哪一层 | [ext4_host.rs](../tests/ext4_host.rs) 的 `dup_retains_shared_offset_and_uses_per_descriptor_cloexec` |
+| 第一次写入只返回 1，下一次才报空间不足 | [ram.rs](../os/src/disk/vfs/ram.rs) 的 `write_user`、`write_slices_fast`。从页内偏移算出当前页还能写多少，再看申请下一页失败时如何返回累计字节数 | [ext4_host.rs](../tests/ext4_host.rs) 的 `sparse_file_offsets_and_short_writes_preserve_pages_on_enospc` |
+| 截断文件后，休眠的 LA64 任务也需要更新映射 | [la_suite_process.rs](../kernel/src/la_suite_process.rs) 搜索 `take_file_truncation`，再到 [la_suite_vm.rs](../kernel/src/la_suite_vm.rs) 查看 `invalidate_file` | [ext4_host.rs](../tests/ext4_host.rs) 的 `shared_mapping_consistency_truncate_drop_caches_and_unlink` 核对文件层，[b_vm_reap.c](../tests/fixtures/b_vm_reap.c) 的 `parked_roots` 覆盖任务恢复 |
+| 等待期间共享文件表的子进程替换了 fd | 从 [rv_vfs.rs](../os/src/disk/rv_vfs.rs) 的 `wait_fds` 追踪就绪检查，再看 [la_suite_process.rs](../kernel/src/la_suite_process.rs) 的 `wake_waiters` 如何重查等待条件 | [b_socket_options.rs](../tests/fixtures/b_socket_options.rs) 的 `select_reuse` 使用共享文件表和 `dup3`，检查唤醒后实际读到的字节 |
+
+### 同一个返回值在不同层的含义
+
+| 接口 | 返回值 | 调用者的下一步 |
+| --- | --- | --- |
+| [RV64 文件调用分派](../os/src/disk/rv_vfs.rs) `file_syscall` | `None` | 当前分派器未处理，继续查找其他实现。 |
+| [RAM 快速路径](../os/src/disk/vfs.rs) `fast_ram_read_raw` | `Ok(None)` | 这次请求不能走快速路径，转普通实现。`Ok(Some(0))` 已有结果，不能再次读取。 |
+| [可阻塞调用](../os/src/disk/vfs.rs) `syscall_may_block` | `None` | 保留原参数，先检查 `take_needs_proc_retry()`。快照过期时刷新后立即重试，其余阻塞请求再按等待条件安排重试。 |
+| 同一可阻塞调用 | `Some(n)` | 短读、短写和非阻塞的 `EAGAIN` 都有确定结果。重复执行可能再次推进偏移，或把非阻塞调用变成等待。 |
+
+### 提交前检查
+
+- **命名和单位**。区分用户可见的 `fd`、打开文件槽 `slot` 和文件节点 `inode`。跨层换算时写明扇区号、页号和字节偏移的单位。例如 [LA64 读窗口](../kernel/src/la_disk/window.rs) 中 `first` 按扇区计，`skip` 按字节计。
+- **接口和实现**。模块开头用 `//!` 说明职责和共享状态。接口用 `///` 说明调用者需要遵守的条件、部分成功和错误返回。分支旁用 `//` 解释顺序约束，尤其是何时可以回退、何时已经产生副作用。
+- **裸指针和借用**。在不安全函数的 `# Safety` 中写明调用条件，在操作点的 `// SAFETY:` 里说明当前路径怎样满足这些条件。优先核对长度、访问方向、页固定期限和重入条件。可对照 [user_copy.rs](../common/user_copy.rs) 的 `page_stream` 和 [processor.rs](../os/src/task/processor.rs) 的 `dispatch`。
+- **验证范围**。在根目录用 `make fmt` 只读检查格式。修改行为时配套检查正常路径、失败后的剩余状态和最后一次释放。按[首页](../README.md)执行相应测试，分别记录宿主、RV64、LA64 的运行结果。`make check` 会覆盖同名构建产物。
+
 ## 2026-11-25 阶段约定
 
 原计划在 11/23–11/29 当周完成四周工作。平台工作先核对评测环境，源码先在 GitHub 完成评审和集成。B 继续在 Windows/WSL2 开发，团队以固定的 rCore ch5 为 RV 功能底座。私人对话留在本地。

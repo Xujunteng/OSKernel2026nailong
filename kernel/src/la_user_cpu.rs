@@ -388,6 +388,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
     if let Some(sp) = initial_sp {
         #[cfg(feature = "la-suite")]
         suite_vm::start_image(&mapping);
+        // 权限表按映像池内的页号索引。段的虚拟起止地址决定页数，池内偏移
+        // 决定从哪里开始填写，虚拟段之间的空洞不能计入已打包的数据。
         for segment in mapping.segments() {
             let first = segment.offset / PAGE_SIZE;
             let pages = (segment.end - segment.start) / PAGE_SIZE;
