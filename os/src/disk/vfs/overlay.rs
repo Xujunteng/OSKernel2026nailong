@@ -766,6 +766,8 @@ impl FileState {
         Ok(u_dir)
     }
 
+    /// 写入前为下层普通文件建立上层副本。已有上层节点时直接复用，
+    /// 避免第二次打开时以旧的下层内容覆盖已写数据。
     pub(super) fn overlay_copy_up_file<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -774,6 +776,8 @@ impl FileState {
         now: Option<(i64, u32)>,
     ) -> Result<u32> {
         self.overlay_check_writable(inode)?;
+        // 在递归处理父目录前取出所需字段，结束对 overlay 的借用。
+        // 复制文件名使后续分配节点时不必继续持有原目录项的引用。
         let (parent, name, upper, lower, is_dir, work_sub) = {
             let overlay = self.overlay.borrow();
             let node = overlay.node(inode)?;

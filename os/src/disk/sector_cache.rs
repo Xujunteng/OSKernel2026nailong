@@ -134,6 +134,8 @@ impl<const N: usize> SectorStore<N> {
 }
 
 impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
+    /// 槽位由扇区号映射而来，发生冲突时只比较槽号会读到别的扇区。
+    /// 命中必须匹配完整标签，同号扇区的设备隔离由各自的缓存实例保证。
     pub(super) fn get(&self, sector: u64) -> Option<&[u8; SECTOR_BYTES]> {
         let slots = self.0.as_ref();
         let slot = &slots[sector as usize % slots.len()];

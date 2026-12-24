@@ -340,10 +340,19 @@ fn resume_user(_retry_store: bool) -> ! {
     };
     set_user_trap_entry();
     unsafe extern "C" {
+        /// # Safety
+        /// Trap entry requires the hardware trap state and a valid `sscratch`.
+        /// Use this symbol only to compute the trampoline offset from Rust.
         unsafe fn __alltraps();
+        /// # Safety
+        /// Jump via the shared trampoline with the user trap context in `a0` and
+        /// its page table token in `a1`. There is no Rust return address.
         unsafe fn __restore();
     }
     let restore_va = linker_symbol_addr!(__restore) - linker_symbol_addr!(__alltraps) + TRAMPOLINE;
+    // SAFETY: Both labels lie in the same trampoline mapped at the same virtual
+    // address in both roots. The context and token were taken from one task above.
+    // The task borrow has ended before assembly switches roots and restores registers.
     unsafe {
         asm!(
             "fence.i",

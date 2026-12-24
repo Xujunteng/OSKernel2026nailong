@@ -69,6 +69,8 @@ pub(crate) fn proc_maps(pid: u32) -> Result<disk::ProcMaps, isize> {
     inner.memory_set.proc_maps()
 }
 
+/// 参数指针属于替换前的地址空间。先从当前用户页取出路径和参数，
+/// 再为新映像构造初始栈。非首领线程还需要处理线程组身份迁移，入口单独拒绝。
 pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
     let task = current_task().expect("exec from a suite task");
     // Changing a non-leader TID into the former leader PID requires de-threading.

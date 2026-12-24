@@ -49,6 +49,8 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     use crate::task::disk_suite::{child_signal, signals};
+    // 只有 None 才继续分发。文件层返回的 Some(-ENOSYS) 已是该调用的结果，
+    // 记录缺失项后原样返回，避免相同参数被另一组接口再次解释。
     if let Some(result) = crate::disk::file_syscall(id, args) {
         if result == -38 {
             crate::task::disk_suite::missing_syscall(id);

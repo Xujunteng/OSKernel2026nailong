@@ -275,6 +275,11 @@ static mut SHARED: [Segments; PROCESSES] = [PRIVATE; PROCESSES];
 /// Return a published slot or copy a fully initialized first segment into
 /// free space. Never use an address or path as a cache key: only trusted
 /// immutable files are eligible. Relocation biases are page aligned.
+///
+/// # Safety
+/// Only the boot hart may publish slots, with all user tasks stopped. When supplied,
+/// `image` must contain the entire initialized segment at its declared offset and
+/// must not overlap the unpublished destination. A key must identify immutable bytes.
 unsafe fn text_slot(
     key: Option<(u32, usize)>,
     segment: Option<&super::la_user_elf::LoadRange>,
@@ -595,6 +600,12 @@ pub(super) fn exec(
     }
 }
 
+/// Select high memory only when the firmware describes a usable extent.
+///
+/// # Safety
+/// Call once before allocating images. At the accepted boot address the entire
+/// 1 MiB FDT slot must be readable, and the advertised pool must be reserved
+/// for this allocator for as long as any process retains an image.
 pub(super) unsafe fn init(dtb: usize) {
     const SLOT: usize = 1024 * 1024;
     if dtb != 0x100000 {

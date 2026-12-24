@@ -733,7 +733,12 @@ pub(crate) struct RamStorage(RefCell<Ram>);
 unsafe impl Sync for RamStorage {}
 
 impl RamStorage {
-    /// The caller must serialize every access to this workspace.
+    /// Bind this workspace to its dedicated page pool.
+    ///
+    /// # Safety
+    /// Serialize all access, including shared borrows. The kernel uses a single hart
+    /// and host tests hold the workspace mutex. `RefCell` alone cannot synchronize
+    /// concurrent callers of this `Sync` wrapper.
     pub(crate) const unsafe fn new(pool: &'static mut FilePages) -> Self {
         Self(RefCell::new(Ram::new(pool)))
     }
@@ -2692,6 +2697,10 @@ impl Ram {
         }
     }
 
+    /// # Safety
+    /// The caller must bound the file range by EOF and supply `len` writable bytes
+    /// outside the page pool. The loop advances through holes as well as data pages,
+    /// so the destination must cover the entire request.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[cold]
     #[inline(never)]
@@ -2866,6 +2875,10 @@ impl Ram {
         Ok(insert_idx)
     }
 
+    /// # Safety
+    /// Check the offset and length before entry. Keep `len` initialized source bytes
+    /// readable outside the pool even if a later allocation fails. A short write
+    /// commits only the prefix already copied.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[cold]
     #[inline(never)]
@@ -4220,6 +4233,9 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
         let mut d = dst.cast::<u64>();
         // Equal alignment is already established. Group loads together
         // to avoid switching between two translations on every word.
+        /// # Safety
+        /// `s` and `d` must be aligned, disjoint ranges of eight `u64` words each,
+        /// initialized at the source and exclusively writable at the destination.
         #[inline(always)]
         unsafe fn copy_64(s: *const u64, d: *mut u64) {
             // SAFETY: only called on aligned, disjoint 64-byte blocks.
@@ -4242,6 +4258,9 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
                 d.add(7).write_volatile(w7);
             }
         }
+        /// # Safety
+        /// Reserve 32 aligned words on each side, with initialized input and exclusive
+        /// output. The complete ranges must be disjoint across all four subcopies.
         #[inline(always)]
         unsafe fn copy_256(s: *const u64, d: *mut u64) {
             // SAFETY: each of the four aligned pairs is inside this block.

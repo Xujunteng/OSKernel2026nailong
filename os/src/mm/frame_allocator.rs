@@ -89,6 +89,8 @@ struct TextImage {
 }
 
 impl StackFrameAllocator {
+    /// 为第一位私有页持有者登记一次引用。页框号是物理编号，计数表从受管范围
+    /// 的首帧开始，分配和释放必须使用相同的相对下标。
     #[cfg(feature = "disk-suite")]
     fn alloc_private(&mut self) -> Option<PhysPageNum> {
         let ppn = self.alloc()?;

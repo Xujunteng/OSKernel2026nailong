@@ -88,6 +88,8 @@ pub(super) fn run_prepared(task: Arc<TaskControlBlock>) -> bool {
     true
 }
 
+// 调度器在切换前将任务交给 PROCESSOR 持有。保存上下文的指针必须跨越切换，
+// 但任务与处理器的排他借用都必须在跳转前释放，供新任务陷入时重新获取。
 fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
     let mut processor = PROCESSOR.exclusive_access();
     let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();

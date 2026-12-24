@@ -66,6 +66,8 @@ impl Actions {
         }; 64],
     );
 
+    /// 替换程序映像后，旧处理函数的地址已失去意义。仅重置捕获动作，
+    /// 保留默认和忽略这两种不依赖旧地址空间的处置。
     pub(crate) fn reset_caught(&mut self) {
         for action in &mut self.0 {
             if action.handler > 1 {

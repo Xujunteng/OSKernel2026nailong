@@ -164,6 +164,10 @@ fn sync_la_seek_hint(
     }
 }
 
+/// # Safety
+/// Keep the trapped address space active and its cached translations valid until
+/// the last slice is consumed. `write` means file output, so only a file read
+/// requires writable user pages. The file cache must belong to `files`.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +227,10 @@ unsafe fn inline_rw_slow(
     Some(len)
 }
 
+/// # Safety
+/// Use the stopped caller’s register frame, file table and translation cache as a
+/// single snapshot. Neither descriptor slots nor mapped pages may be recycled
+/// between reading the iovec array and consuming the last validated slice.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn inline_iov(
@@ -350,6 +358,10 @@ fn inline_stat(
     }
 }
 
+/// # Safety
+/// Keep the calling task stopped and use its current mappings and descriptor cache.
+/// `group` selects the leader’s action table. A private update requires exclusive
+/// access to that table for the entire copy and commit.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

@@ -127,6 +127,8 @@ impl ImageMapping {
         Ok(mapping)
     }
 
+    // 把程序和解释器的装载段归入同一映像。先核对合计段数，
+    // 再加各自的装载偏移并按页取整，不能直接用文件偏移代替用户虚拟地址。
     fn append(&mut self, layout: &linux_elf::Image, bias: usize) -> Result<(), &'static str> {
         if self.count + layout.count > MAX_IMAGE_SEGMENTS {
             return Err("too many combined LoongArch load segments");
