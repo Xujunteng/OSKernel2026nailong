@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# 默认验证 official-rv 的填充与复制。传入 la 时验证 official-la 的填充。
+# 默认验证 official-rv 的填充与复制。传入 la 时验证 official-la 的填充与复制。
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -48,6 +48,7 @@ for mode in contest default; do
         grep -Fxq "RV kernel copy 25920 bounds and return values passed" "$tmp/serial"
     else
         grep -Fxq "LA kernel fill 13500 bounds and return values passed" "$tmp/serial"
+        grep -Fxq "LA kernel copy 86400 bounds and return values passed" "$tmp/serial"
     fi
     if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi
 done

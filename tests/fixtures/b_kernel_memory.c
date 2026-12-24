@@ -17,6 +17,10 @@ static void one(Byte *dst, int n, int value, int left, int right) {
     for (int i = n; i < n + right; ++i) CHECK(p[i] == sentinel);
 }
 #ifdef __riscv
+enum { ALIGNMENTS = 8 };
+#else
+enum { ALIGNMENTS = 16 };
+#endif
 extern void *target_copy(void *, const void *, unsigned long);
 static void copy_case(Byte *dst, const Byte *src, int n, int left, int right) {
     volatile Byte *d = dst;
@@ -37,12 +41,12 @@ static void copies(Byte *start, Byte *end) {
     int total = 0;
     for (int k = 0; k < 270; ++k) {
         int n = k < 258 ? k : sizes[k - 258];
-        for (int i = 0; i < 8; ++i) {
-            for (int j = 0; j < 8; ++j) {
+        for (int i = 0; i < ALIGNMENTS; ++i) {
+            for (int j = 0; j < ALIGNMENTS; ++j) {
                 copy_case(start + 32 + i, src + 32 + j, n, 32, 32);
                 ++total;
             }
-            // 让源或目标恰好贴着保护页，另一侧遍历所有 8 种对齐。
+            // 让源或目标恰好贴着保护页，另一侧遍历所有对齐余数。
             copy_case(start, src + 32 + i, n, 0, 32);
             copy_case(end - n, src + 32 + i, n, 32, 0);
             copy_case(start + 32 + i, src, n, 32, 32);
@@ -50,11 +54,18 @@ static void copies(Byte *start, Byte *end) {
             total += 4;
         }
     }
+#ifdef __riscv
     CHECK(total == 25920);
-    CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
-    SAY(ARCH " kernel copy 25920 bounds and return values passed\n");
-}
+#else
+    CHECK(total == 86400);
 #endif
+    CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
+#ifdef __riscv
+    SAY(ARCH " kernel copy 25920 bounds and return values passed\n");
+#else
+    SAY(ARCH " kernel copy 86400 bounds and return values passed\n");
+#endif
+}
 void _start(void) {
     long area = SYS(222, 0, 5 * PAGE, 3, 0x22, -1, 0);
     CHECK(area > 0);
@@ -76,9 +87,7 @@ void _start(void) {
         }
     }
     CHECK(total == 13500);
-#ifdef __riscv
     copies(start, end);
-#endif
     CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
     SAY(ARCH " kernel fill 13500 bounds and return values passed\n");
     quit(0);

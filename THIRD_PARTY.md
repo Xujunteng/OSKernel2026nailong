@@ -210,6 +210,12 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 
 2026-12-17，B 在 RV 补充解释器的原有 musl 源包（固定提交 `b76f37fd5625d038141b52184956fb4b7838e9a5`）上应用自写的 [nice 错误转换补丁](third_party/musl-rv64/nice-errno.patch)，沿用 [MIT 许可](third_party/musl-rv64/COPYRIGHT)。仅在 nice 调用受限时将 setpriority 的 EACCES 转为 EPERM。双架构的优先级查询、权限和继承按 [Linux v6.12 系统调用](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[调度接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) 和 [能力检查](https://github.com/torvalds/linux/blob/v6.12/security/commoncap.c) 自写，使用 Codex 辅助。未修改原始归档、赛题或镜像。普通任务时间片仍未按 nice 加权。
 
+## LoongArch64 普通内存复制
+
+2026-12-24，B 使用 Codex 辅助，根据本队内核的采样结果和已有 RV64 复制函数，独立编写龙架构的非重叠复制实现。入口沿用本队已有的 LSX 使能与陷入现场保护。对照 [LoongArch ELF ABI](https://loongson.github.io/LoongArch-Documentation/LoongArch-ELF-ABI-EN.html) 和 [LLVM 的 LoongArch 调用约定](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/LoongArch/LoongArchCallingConv.td) 核对寄存器使用。没有引入外部实现、库或新构建选项。
+
+扩展本队的内核内存回归，在隔离的来宾程序中直接执行最终内核的叶函数指令。源区间只读，源和目标两侧均设保护页，逐一检查不同长度、16 种起始偏移、目标前后哨兵与函数返回值。赛事镜像、测试负载、时钟和判分均未修改。
+
 ## LoongArch 本地模拟器对照
 
 2026-12-13，`tools/qemu-9.2.1-la-pnx.patch` 针对 [QEMU v9.2.1 的 target/loongarch/cpu.c](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/target/loongarch/cpu.c)，原文件 © 2021 Loongson Technology Corporation Limited，补丁沿用 GPL-2.0-or-later。仅把 PNX 移到无需重新取指更新 BADI 的异常路径。[QEMU 源包](https://download.qemu.org/qemu-9.2.1.tar.xz) SHA-256 为 `72874fe9c395ced0c7fd7c22c43744072697f7ee1926a72237bd81784b2faf62`。没有引入 QEMU 二进制。仅用于开发机上独立构建和对照，默认构建、比赛内核和原始模拟器均不应用该补丁。见 [复跑说明](docs/a-la-nx-wait.md)。
