@@ -73,6 +73,11 @@ mod mount;
 mod overlay;
 #[path = "vfs/pipe.rs"]
 mod pipe;
+#[cfg(any(test, target_arch = "riscv64"))]
+#[path = "vfs/pipe_readers.rs"]
+mod pipe_readers;
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) use pipe_readers::{PipeReaders, PipeWake};
 #[path = "vfs/process_vm.rs"]
 mod process_vm;
 #[path = "vfs/procfs.rs"]
@@ -1676,7 +1681,6 @@ impl FileState {
         Some(wait)
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_poll_generation(&self) -> (u64, Option<u16>) {
         let generation = self.pipes.poll_generation;
         let queue = self

@@ -111,6 +111,24 @@ impl<W> WaitQueue<W> {
         true
     }
 
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn len(&self) -> usize {
+        self.blocked.exclusive_access().len()
+    }
+
+    /// 仅当调用者已证明至多一个匹配时使用。删除时保持其余等待者顺序。
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn wake_unique(&self, mut ready: impl FnMut(&mut W) -> bool) -> bool {
+        let mut blocked = self.blocked.exclusive_access();
+        if let Some(index) = blocked.iter_mut().position(|(_, w)| ready(w)) {
+            let (task, _) = blocked.remove(index).expect("matched waiter");
+            Self::resume(task);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Keep the FIFO order and deadlines of waiters whose event has not occurred.
     #[cfg(feature = "disk-suite")]
     pub(crate) fn wake_matching(&self, mut ready: impl FnMut(&mut W) -> bool) {

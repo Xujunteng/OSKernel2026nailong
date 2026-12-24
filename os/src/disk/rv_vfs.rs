@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
+use super::vfs::{PipeReaders, PipeWake};
 use super::{
     DISK, ext4,
     vfs::{
@@ -318,11 +319,18 @@ lazy_static! {
     static ref NETWORK_POLLERS: WaitQueue<super::vfs::select::SocketWatch> = WaitQueue::new();
 }
 
+// SAFETY: 同 FILES，仅在单核运行的同步操作期间借用，不跨调度持有。
+static READERS: UPSafeCell<PipeReaders> = unsafe { UPSafeCell::new(PipeReaders::EMPTY) };
+
 fn notify_pipe_change(before: u64, after: u64) {
+    notify_transfer(before, after, None);
+}
+
+fn notify_transfer(before: u64, after: u64, short: Option<(u64, bool)>) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
         NETWORK_POLLERS.wake_matching(|_| true);
-        notify_poll_change();
+        notify_poll_change(short);
     }
 }
 
@@ -334,9 +342,38 @@ pub(crate) fn discard_group_file_waiters(tgid: usize) {
     POLL_WAITERS.discard_group(tgid);
 }
 
-fn notify_poll_change() {
+fn notify_poll_change(short: Option<(u64, bool)>) {
+    let count = POLL_WAITERS.len();
+    if count == 0 {
+        return;
+    }
     let files = FILES.exclusive_access();
-    POLL_WAITERS.wake_matching(|wait| wait.changed(&files));
+    let mut readers = READERS.exclusive_access();
+    if let Some((before, write)) = short {
+        match readers.transfer(&files, count, before, write) {
+            PipeWake::Quiet => return,
+            PipeWake::Reader(q) => {
+                // 索引只给出候选。实际事件仍由原订阅核实，未命中时全查。
+                if POLL_WAITERS
+                    .wake_unique(|wait| wait.read_queue(&files) == Some(q) && wait.changed(&files))
+                {
+                    return;
+                }
+            }
+            PipeWake::Scan => {}
+        }
+    }
+
+    readers.reset(&files);
+    let mut kept = 0;
+    POLL_WAITERS.wake_matching(|wait| {
+        if wait.changed(&files) {
+            return true;
+        }
+        readers.insert(&files, wait, kept);
+        kept += 1;
+        false
+    });
 }
 
 pub(crate) fn discard_file_waiters() {
@@ -345,6 +382,7 @@ pub(crate) fn discard_file_waiters() {
     PIPE_WAITERS.clear();
     NETWORK_POLLERS.clear();
     POLL_WAITERS.clear();
+    *READERS.exclusive_access() = PipeReaders::EMPTY;
 }
 
 // A zero-page store changes the leaf shared by the shadow and user roots.
@@ -455,7 +493,7 @@ fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
     let buf = &mut scratch[..len];
     loop {
         let mut park = None;
-        let (before, after, count) = {
+        let (before, after, count, poll) = {
             // SAFETY: a checked, resident single-page translation with no
             // switch or VM edit between lookup and copy. Do not alias a
             // shared file page with the RAM pool while borrowing the VFS.
@@ -465,6 +503,7 @@ fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
             }
             let mut transfer = |files: &mut FileState| {
                 let before = files.pipe_generation();
+                let poll = files.local_poll_generation().0;
                 let count = if files.resident_device_io(fd, buf, write) {
                     Some(len)
                 } else {
@@ -473,7 +512,7 @@ fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
                 if count.is_none() && !write {
                     park = files.empty_pipe_wait(fd);
                 }
-                (before, files.pipe_generation(), count)
+                (before, files.pipe_generation(), count, poll)
             };
             let result = {
                 let mut files = FILES.exclusive_access();
@@ -491,7 +530,7 @@ fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
             result
         };
         if let Some(n) = count {
-            notify_pipe_change(before, after);
+            notify_transfer(before, after, Some((poll, write)));
             return Some(n);
         }
         let interest = park?;
@@ -872,7 +911,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         // close and dup3 can invalidate a descriptor without closing the
         // underlying endpoint when another description still references it.
         if before == after && matches!(id, 24 | 57) {
-            notify_poll_change();
+            notify_poll_change(None);
         }
         if let Some(value) = result {
             // sendto(MSG_NOSIGNAL) returns EPIPE without raising SIGPIPE.
@@ -935,7 +974,16 @@ fn park_file_waiter(
             && !signals::current_has_deliverable()
     };
     if let Some(wait) = interest {
-        POLL_WAITERS.park_with_interest(wait, deadline, unchanged);
+        POLL_WAITERS.park_with_interest(wait, deadline, || {
+            if !unchanged() {
+                return false;
+            }
+            // 只有确定进入等待的任务才加入索引，引用在实际调度前释放。
+            READERS
+                .exclusive_access()
+                .insert(&FILES.exclusive_access(), &wait, POLL_WAITERS.len());
+            true
+        });
     } else {
         PIPE_WAITERS.park_if_until(deadline, unchanged);
     }
