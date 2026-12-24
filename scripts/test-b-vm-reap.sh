@@ -62,6 +62,8 @@ probe() {
         grep -Fxq "$label $check passed" "$dir/serial"
     done
     if [ "$arch" = la ]; then
+        grep -Fxq 'LA parked COW and shared file passed' "$dir/serial"
+        grep -Fxq 'LA parked truncate passed' "$dir/serial"
         grep -Fxq 'LA high anonymous mapping passed' "$dir/serial"
     else
         grep -Fxq 'RV file buffers passed' "$dir/serial"

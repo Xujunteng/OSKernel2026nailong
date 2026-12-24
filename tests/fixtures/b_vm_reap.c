@@ -479,6 +479,102 @@ static void leader_exit(void) {
 }
 
 #ifdef __loongarch__
+// 让一批子进程持有私有副本，另一批进程退出并复用槽位。分别覆盖可缓存和
+// 超过备用页表数量的情况。只有收到共享页里的通知后，子进程才会继续写入。
+static void parked_roots(void) {
+    enum { page = 4096 };
+    volatile unsigned char *private =
+        (volatile unsigned char *)SYS(222,0,2*page,3,0x22,-1,0);
+    volatile unsigned char *gate =
+        (volatile unsigned char *)SYS(222,0,page,3,0x21,-1,0);
+    CHECK((i64)private > 0 && (i64)gate > 0);
+    int fd = SYS(56,-100,"/tmp/b-parked-roots",0x242,0600,0,0);
+    CHECK(fd >= 0 && SYS(46,fd,2*page,0,0,0,0) == 0);
+    volatile unsigned char *shared =
+        (volatile unsigned char *)SYS(222,0,2*page,3,1,fd,0);
+    volatile unsigned char *own =
+        (volatile unsigned char *)SYS(222,0,2*page,3,2,fd,0);
+    CHECK((i64)shared > 0 && (i64)own > 0);
+    shared[0] = 41;
+    own[0] = 47;
+    CHECK(shared[0] == 41);
+
+    int code = -1;
+    for (int n = 4; n <= 9; n += 5) {
+        int children[9];
+        private[0] = n;
+        private[page] = 7;
+        for (int i = 0; i <= n; i++) gate[i] = 0;
+        for (int i = 0; i < n; i++) {
+            int pid = SYS(220,17,0,0,0,0,0);
+            CHECK(pid >= 0);
+            if (!pid) {
+                CHECK(private[0] == n && own[0] == 47 && shared[0] == 41);
+                private[0] = 60+i;
+                own[0] = 80+i;
+                gate[i] = 1;
+                for (int k = 0; !gate[n]; k++) {
+                    CHECK(k < 8192);
+                    SYS(124,0,0,0,0,0,0);
+                }
+                CHECK(private[0] == 60+i && own[0] == 80+i);
+                CHECK(private[page] == 7);
+                private[page] = 99;
+                shared[42+i] = 100+i;
+                quit(30+i);
+            }
+            children[i] = pid;
+        }
+        for (int i = 0; i < n; i++) {
+            for (int k = 0; !gate[i]; k++) {
+                CHECK(k < 8192);
+                SYS(124,0,0,0,0,0,0);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            int pid = SYS(220,17,0,0,0,0,0);
+            CHECK(pid >= 0);
+            if (!pid) {
+                CHECK(private[0] == n && own[0] == 47);
+                private[0] = 200;
+                own[0] = 199;
+                quit(i+1);
+            }
+            CHECK(SYS(260,pid,&code,0,0,0,0) == pid && code == (i+1)*256);
+            CHECK(private[0] == n && own[0] == 47 && shared[0] == 41);
+        }
+        private[page] = 203;
+        gate[n] = 1;
+        for (int i = n-1; i >= 0; i--) {
+            CHECK(SYS(260,children[i],&code,0,0,0,0) == children[i]);
+            CHECK(code == (i+30)*256 && shared[42+i] == 100+i);
+            shared[42+i] = 0;
+        }
+        CHECK(private[page] == 203 && private[0] == n && own[0] == 47);
+    }
+    SAY("LA parked COW and shared file passed\n");
+
+    // 父进程挂起时截断文件并恢复长度，旧页不得在返回时重新可见。
+    shared[page] = 202;
+    int pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(shared[page] == 202);
+        CHECK(SYS(46,fd,page,0,0,0,0) == 0);
+        CHECK(SYS(46,fd,2*page,0,0,0,0) == 0);
+        quit(0);
+    }
+    CHECK(SYS(260,pid,&code,0,0,0,0) == pid && code == 0);
+    CHECK(shared[page] == 0 && shared[0] == 41 && own[0] == 47);
+    CHECK(SYS(215,private,2*page,0,0,0,0) == 0);
+    CHECK(SYS(215,gate,page,0,0,0,0) == 0);
+    CHECK(SYS(215,shared,2*page,0,0,0,0) == 0);
+    CHECK(SYS(215,own,2*page,0,0,0,0) == 0);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    CHECK(SYS(35,-100,"/tmp/b-parked-roots",0,0,0,0) == 0);
+    SAY("LA parked truncate passed\n");
+}
+
 // Exercise the high anonymous window on the 1 GiB virt machine. A second
 // mapping must see zeroes, and only resident pages may consume high RAM.
 static void large_private(void) {
@@ -634,6 +730,7 @@ void _start(void) {
     guarded_stacks();
     vm_range();
 #ifdef __loongarch__
+    parked_roots();
     large_private();
 #endif
     accounting();
