@@ -4058,6 +4058,43 @@ fn resident_pipe_matches_slow_io_and_defers_blocking_signals_and_packets() {
 }
 
 #[test]
+fn pipe_writer_retry_rechecks_alias_table_flags_peer_and_close_epoch() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    macro_rules! call {
+        ($id:expr, $fd:expr, $a:expr, $b:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$fd, $a, $b, 0, 0, 0])
+        };
+    }
+    assert_eq!(call!(59, 0, 0, 0), 0);
+    assert_eq!(call!(23, 4, 0, 0), 5);
+    let saved = files.pipe_writer(4).unwrap();
+    assert_eq!(files.pipe_writer(3), None);
+    assert_ne!(files.pipe_writer(5), Some(saved));
+    assert!(files.local_io_wait(64, 4).is_none());
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_ne!(files.pipe_writer(4), Some(saved));
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    files.select_process(2).unwrap();
+    assert_eq!(files.pipe_writer(4), Some(saved));
+    assert_eq!(call!(25, 5, 4, 0o4000), 0);
+    assert_eq!(files.pipe_writer(4), None);
+    assert_eq!(call!(25, 5, 4, 0), 0);
+    // 同一管道的别名覆盖原 fd 也要作废旧快照。
+    assert_eq!(call!(24, 5, 4, 0), 4);
+    let replacement = files.pipe_writer(4).unwrap();
+    assert_ne!(replacement, saved);
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    assert_eq!(files.pipe_writer(4), None);
+    assert_eq!(call!(59, 0, 0o40000, 0), 0);
+    assert_eq!(files.pipe_writer(6), None);
+}
+
+#[test]
 fn pipe_page_transfers_validate_before_publishing_and_preserve_fallbacks() {
     const PAGE: usize = 4096;
     let mut image = sample();
