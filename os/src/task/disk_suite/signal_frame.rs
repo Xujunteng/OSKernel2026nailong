@@ -16,13 +16,21 @@ const GREGS: usize = UCONTEXT + 176;
 const FPREGS: usize = GREGS + 32 * 8;
 const FCSR: usize = FPREGS + 32 * 8;
 const FRAME_SIZE: usize = FPREGS + 528; // RV64 union __riscv_fp_state, aligned to 16
+
+// 将内核栈上的副本按 16 字节对齐，避免逐字节拼接寄存器。只传递数组本身，
+// 不把包装结构的对齐填充或内核陷入信息暴露给用户。
+#[repr(C, align(16))]
+struct FrameBuffer([u8; FRAME_SIZE]);
+
 const EFAULT: isize = -14;
 
-fn get_word(frame: &[u8], offset: usize) -> usize {
+#[inline(always)]
+fn get_word(frame: &[u8; FRAME_SIZE], offset: usize) -> usize {
     usize::from_ne_bytes(frame[offset..offset + 8].try_into().unwrap())
 }
 
-fn put_word(frame: &mut [u8], offset: usize, word: usize) {
+#[inline(always)]
+fn put_word(frame: &mut [u8; FRAME_SIZE], offset: usize, word: usize) {
     frame[offset..offset + 8].copy_from_slice(&word.to_ne_bytes());
 }
 
@@ -65,13 +73,14 @@ impl<'a> FrameState<'a> {
         if resident && !resident_user_buffer(token, address, FRAME_SIZE, UserAccess::Write) {
             return Err(EFAULT);
         }
-        let mut frame = [0u8; FRAME_SIZE];
+        let mut buf = FrameBuffer([0; FRAME_SIZE]);
+        let frame = &mut buf.0;
         frame[..UCONTEXT].copy_from_slice(info);
         frame[UC_STACK..MASK].copy_from_slice(&inner.altstack.encode());
         frame[MASK..MASK + 8].copy_from_slice(&old_mask.to_ne_bytes());
-        put_word(&mut frame, GREGS, cx.sepc);
+        put_word(frame, GREGS, cx.sepc);
         for reg in 1..32 {
-            put_word(&mut frame, GREGS + 8 * reg, cx.x[reg]);
+            put_word(frame, GREGS + 8 * reg, cx.x[reg]);
         }
         for (dst, value) in frame[FPREGS..FCSR]
             .as_chunks_mut::<8>()
@@ -85,7 +94,7 @@ impl<'a> FrameState<'a> {
 
         // Validate all destination pages before publishing any bytes or changing
         // the interrupted context. The frame lives on the target thread's stack.
-        copy_to_user(token, address as *mut u8, &frame).ok_or(EFAULT)?;
+        copy_to_user(token, address as *mut u8, frame).ok_or(EFAULT)?;
         inner.altstack.after_delivery();
         cx.x[1] = restorer;
         cx.x[2] = address;
@@ -107,9 +116,10 @@ impl<'a> FrameState<'a> {
         {
             return Err(EFAULT);
         }
-        let mut frame = [0u8; FRAME_SIZE];
-        copy_from_user(token, address as *const u8, &mut frame).ok_or(EFAULT)?;
-        let pc = get_word(&frame, GREGS);
+        let mut buf = FrameBuffer([0; FRAME_SIZE]);
+        let frame = &mut buf.0;
+        copy_from_user(token, address as *const u8, frame).ok_or(EFAULT)?;
+        let pc = get_word(frame, GREGS);
         if !user_instruction(token, pc) || frame[FPREGS + 516..].iter().any(|&b| b != 0) {
             return Err(EFAULT);
         }
@@ -117,7 +127,7 @@ impl<'a> FrameState<'a> {
         // the supervisor stack, the kernel page table or a trap entry from userspace.
         cx.sepc = pc;
         for reg in 1..32 {
-            cx.x[reg] = get_word(&frame, GREGS + 8 * reg);
+            cx.x[reg] = get_word(frame, GREGS + 8 * reg);
         }
         for (dst, bytes) in cx.fp.iter_mut().zip(frame[FPREGS..FCSR].as_chunks::<8>().0) {
             *dst = u64::from_ne_bytes(*bytes);
@@ -128,6 +138,6 @@ impl<'a> FrameState<'a> {
         let _ = inner
             .altstack
             .install(frame[UC_STACK..MASK].try_into().unwrap(), cx.x[2]);
-        Ok(get_word(&frame, MASK) as u64)
+        Ok(get_word(frame, MASK) as u64)
     }
 }

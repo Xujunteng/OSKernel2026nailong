@@ -11,6 +11,12 @@ const EXT: usize = MCONTEXT + 272;
 const LSX: usize = EXT + 16;
 const END: usize = LSX + 528;
 const FRAME: usize = END + 16;
+
+// 对齐内核栈上的临时副本，避免逐字节拼接寄存器。用户态仍按原有偏移读写。
+#[repr(C, align(16))]
+struct FrameBuffer([u8; FRAME]);
+const _: () = assert!(FRAME <= PAGE_SIZE);
+
 const LSX_MAGIC: u32 = 0x5358_0001;
 pub(super) const RESTORE: usize = STACK_BASE + STACK_BYTES;
 
@@ -88,6 +94,30 @@ pub(super) struct FrameState<'a> {
     pub altstack: &'a mut AltStack,
 }
 
+// 只处理当前进程已驻留的私有映射。信号帧最多跨两页，每一页单独核对访问权限。
+// 跨页时先检查两段再复制。尾页无效时不能写入首段。返回前不会进入用户态。
+fn with_private_frame(
+    addr: usize,
+    len: usize,
+    write: bool,
+    mut copy: impl FnMut(*mut u8, core::ops::Range<usize>),
+) -> Result<(), isize> {
+    if len != FRAME {
+        return Err(-14);
+    }
+    let first = len.min(PAGE_SIZE - addr % PAGE_SIZE);
+    let head = resident(addr, first, write).ok_or(-14isize)?;
+    if first == len {
+        copy(head, 0..first);
+    } else {
+        let next = addr.checked_add(first).ok_or(-14isize)?;
+        let tail = resident(next, len - first, write).ok_or(-14isize)?;
+        copy(head, 0..first);
+        copy(tail, first..len);
+    }
+    Ok(())
+}
+
 impl FrameState<'_> {
     fn save(
         &mut self,
@@ -105,7 +135,8 @@ impl FrameState<'_> {
                 FRAME,
             )
             .ok_or(-14isize)?;
-        let mut frame = [0; FRAME];
+        let mut buf = FrameBuffer([0; FRAME]);
+        let frame = &mut buf.0;
         let ctx = &self.context;
         frame[..INFO].copy_from_slice(info);
         frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
@@ -137,7 +168,7 @@ impl FrameState<'_> {
             .fold(0u64, |bits, (i, b)| bits | (u64::from(*b & 1) << (i * 8)));
         frame[LSX + 512..LSX + 520].copy_from_slice(&fcc.to_le_bytes());
         frame[LSX + 520..LSX + 524].copy_from_slice(&ctx.fcsr.to_le_bytes());
-        store(addr, &frame)?;
+        store(addr, frame)?;
         self.altstack.after_delivery();
         let block = if action.flags & 0x4000_0000 != 0 {
             0
@@ -160,12 +191,13 @@ impl FrameState<'_> {
         load: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
         mapped: impl FnOnce(usize) -> bool,
     ) -> Result<(), isize> {
-        let mut frame = [0; FRAME];
+        let mut buf = FrameBuffer([0; FRAME]);
+        let frame = &mut buf.0;
         let addr = self.context.regs[3];
         if !addr.is_multiple_of(16) {
             return Err(-14);
         }
-        load(addr, &mut frame)?;
+        load(addr, frame)?;
         let word = |i: usize| u64::from_le_bytes(frame[i..i + 8].try_into().unwrap());
         let u32_at = |i: usize| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
         let pc = word(MCONTEXT) as usize;
@@ -210,10 +242,11 @@ impl FrameState<'_> {
         if self.context.regs[11] == 139 {
             self.restore(
                 |ptr, bytes| {
-                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
-                    // SAFETY: a single checked, resident user page and a kernel buffer.
-                    unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len()) };
-                    Ok(())
+                    with_private_frame(ptr, bytes.len(), false, |src, range| {
+                        let dst = &mut bytes[range];
+                        // SAFETY: 用户页已检查可读，内核临时缓冲区独立且与源等长。
+                        unsafe { copy_user_bytes(src, dst.as_mut_ptr(), dst.len()) };
+                    })
                 },
                 |pc| space.user_code(pc),
             )
@@ -243,10 +276,11 @@ impl FrameState<'_> {
             self.context.regs[4] = 0;
             if self
                 .save(signal, &wire, action, self.signals.blocked, |ptr, bytes| {
-                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
-                    // SAFETY: destination is private, resident and writable throughout.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-                    Ok(())
+                    with_private_frame(ptr, bytes.len(), true, |dst, range| {
+                        let src = &bytes[range];
+                        // SAFETY: 当前用户私有页已检查可写，源位于独立内核栈中。
+                        unsafe { copy_user_bytes(src.as_ptr(), dst, src.len()) };
+                    })
                 })
                 .is_err()
             {

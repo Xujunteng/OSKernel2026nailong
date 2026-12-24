@@ -7,6 +7,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root"
 echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
+fixture=b_signal_buffers
+if [ "${1:-}" = --frames ]; then
+    fixture=b_frame_edges
+    shift
+fi
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do
     case "$arch" in
@@ -19,7 +24,7 @@ for arch in "$@"; do
         *) echo 'Expected rv or la' >&2; exit 2 ;;
     esac
     "$cc" -O2 -ffreestanding -fno-stack-protector -nostdlib -static $flags \
-        -Wl,-z,noseparate-code tests/fixtures/b_signal_buffers.c -o "$tmp/root/busybox"
+        -Wl,-z,noseparate-code "tests/fixtures/$fixture.c" -o "$tmp/root/busybox"
     truncate -s 16M "$tmp/$arch.img"
     mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/$arch.img"
     for mode in contest default; do
@@ -36,9 +41,13 @@ for arch in "$@"; do
         cat "$tmp/serial"
         grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
         grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
-        for marker in 'alias' 'boundary' 'abi' 'mask'; do
-            grep -Fxq "$label action $marker passed" "$tmp/serial"
-        done
+        if [ "$fixture" = b_frame_edges ]; then
+            grep -Fxq "$label nested signal frames passed" "$tmp/serial"
+        else
+            for marker in 'alias' 'boundary' 'abi' 'mask'; do
+                grep -Fxq "$label action $marker passed" "$tmp/serial"
+            done
+        fi
         if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi
     done
 done
