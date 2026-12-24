@@ -7,13 +7,13 @@ impl super::FileState {
     // A dispatch hint only. The transfer itself still checks flags, owner,
     // notification state, peer lifetime and backpressure in resident_pipe_io.
     #[cfg(target_arch = "loongarch64")]
-    pub(crate) fn anonymous_pipe(&self, fd: usize) -> bool {
+    pub(crate) fn anonymous_pipe_queue(&self, fd: usize) -> Option<usize> {
         use super::Object;
-        self.fd(fd).is_ok_and(|entry| {
-            self.files[entry.slot()].as_ref().is_some_and(|file| {
-                matches!(file.object, Object::PipeRead(_) | Object::PipeWrite(_))
-            })
-        })
+        let entry = self.fd(fd).ok()?;
+        match self.files[entry.slot()].as_ref()?.object {
+            Object::PipeRead(q) | Object::PipeWrite(q) => Some(q),
+            _ => None,
+        }
     }
 
     /// An empty, blocking anonymous reader can use the same fd snapshot

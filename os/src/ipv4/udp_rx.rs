@@ -202,7 +202,7 @@ impl Socket {
         // the socket limit or aggregate pressure across parallel receivers.
         if self.id != sender
             && (queue.packets.len() == MAX_PACKETS
-                || queue.bytes + sent.bytes > self.buffers.rx
+                || queue.bytes + receive_margin(sent.bytes, queue.packets.len()) > self.buffers.rx
                 || !storage.room_for(sent.bytes, 1))
         {
             sent.pressure = true;
@@ -385,7 +385,7 @@ pub(crate) fn push_resident(
     let limit = target.buffers.rx;
     if queue.is_empty()
         || queue.packets.len() + 1 >= MAX_PACKETS
-        || queue.bytes + 2 * len > limit
+        || queue.bytes + len + receive_margin(len, queue.packets.len() + 1) > limit
         || !n.udp_storage.room_for(len, 2)
     {
         return None;
@@ -417,4 +417,16 @@ pub(crate) fn pop_resident(
         .receive(&mut n.udp_storage, false, |data| copy(data, peer))
         .ok()
         .map(|(n, _)| n)
+}
+
+// 仅用于本机 UDP 的调度提示。首包会通知读端，留出下一包的空间即可。
+// LA 上一旦出现积压，在字节额度耗尽前再留一包余量，让读端有机会先排空。
+// 长度均经 UDP_MAX 检查。实际接收上限和丢包规则仍由 Queue::push 独立执行。
+#[inline]
+fn receive_margin(bytes: usize, queued: usize) -> usize {
+    if cfg!(target_arch = "loongarch64") && queued > 1 {
+        2 * bytes
+    } else {
+        bytes
+    }
 }

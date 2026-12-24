@@ -664,7 +664,7 @@ impl Task {
     };
 
     fn is_process(&self, slot: usize) -> bool {
-        self.group == slot && self.state != State::Free
+        self.group == slot && !matches!(self.state, State::Free)
     }
 
     fn retrying_unix(&self) -> bool {
@@ -783,6 +783,8 @@ static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
 #[path = "la_suite_parked.rs"]
 mod parked;
+#[path = "la_root_cache.rs"]
+mod root_cache;
 #[path = "la_suite_turns.rs"]
 mod turns;
 use turns::{DispatchQueue, Turns};
@@ -795,13 +797,21 @@ struct Dispatch {
     deadline: u64,
 }
 
+// 仅用于唤醒后的本次选择，切换进程或再次进入用户态后必须重新计算。
+struct WakeState {
+    woke: bool,
+    sleep: Option<u64>,
+    ordinary_only: bool,
+}
+
 // A small bounded set of reusable page tables. Only the selected root
 // participates in translations. The remaining metadata stays in the VM
 // and file owners. Never make a parked root responsible for frame lifetime.
-const STANDBY: usize = 7;
+const LOW_STANDBY: usize = 7;
+const STANDBY: usize = LOW_STANDBY + image_pool::EXTRA_ROOTS;
 type Spare = Option<AddressSpace<'static>>;
-static mut SPARE_TABLES: [[Table; TABLE_COUNT]; STANDBY] =
-    [const { [const { Table::EMPTY }; TABLE_COUNT] }; STANDBY];
+static mut SPARE_TABLES: [[Table; TABLE_COUNT]; LOW_STANDBY] =
+    [const { [const { Table::EMPTY }; TABLE_COUNT] }; LOW_STANDBY];
 
 // A slot names a physical table bank. Keep its translation tag, sparse
 // 各页表的存储位置保持不动，active 和 slots 记录当前用途。交换索引只改变
@@ -856,8 +866,13 @@ fn spare_tables(index: usize) -> AddressSpace<'static> {
     // SAFETY: the sole hart creates one address space per disjoint bank.
     // No previous suite holds a live root here. Never initialize twice
     // while a bank may be selected as the active user page table.
-    let mut root = unsafe { AddressSpace::new(&mut (*addr_of_mut!(SPARE_TABLES))[index]) }
-        .expect("LA standby tables");
+    let mut root = if index < LOW_STANDBY {
+        unsafe { AddressSpace::new(&mut (*addr_of_mut!(SPARE_TABLES))[index]) }
+            .expect("LA standby tables")
+    } else {
+        // SAFETY: 每个物理表组只由 RootBanks 创建一次，当前进程独占。
+        unsafe { image_pool::extra_root(index - LOW_STANDBY) }
+    };
     root.reserve_sparse(
         crate::linux_vm::RESERVATION_START,
         crate::linux_vm::RESERVATION_BYTES,
@@ -890,8 +905,7 @@ struct Tasks<'a> {
     scheduled_at: u64,
     family_divisor: u64,
     reschedule_after_dispatch: bool,
-    parked: [Option<usize>; STANDBY],
-    evict: usize,
+    parked: root_cache::RootCache<LIMIT, STANDBY>,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -1002,8 +1016,7 @@ impl<'a> Tasks<'a> {
             scheduled_at: now,
             family_divisor: 1,
             reschedule_after_dispatch: false,
-            parked: [None; STANDBY],
-            evict: 0,
+            parked: root_cache::RootCache::new(LOW_STANDBY + image_pool::extra_roots()),
             kernel_slice: None,
             actions,
         }
@@ -1131,22 +1144,17 @@ impl<'a> Tasks<'a> {
         let vm = self.slots[owner].vm;
         let old = ACTIVE_GROUP.load(Ordering::Relaxed);
         if old != vm {
-            let previous = self.parked.iter().position(|&id| id == Some(vm));
-            let restored = previous.is_some();
-            // Deferred writes (including COW revocation on fork) need a
-            // rebuild on return. Never remember an exiting group's root.
+            // 仍有延迟写保护或已经退出的根不得进入备用表。恢复路径只替换
+            // 根索引，原来的 ASID、叶表和变更记录始终跟随物理页表。
             let keep = self.slots[self.active].state.is_live() && suite_vm::can_park(old);
-            if restored || keep {
-                let bank = previous.unwrap_or_else(|| {
-                    let cursor = self.evict;
-                    self.evict = (cursor + 1) % STANDBY;
-                    cursor
-                });
+            let restored = if let Some((bank, hit)) = self.parked.exchange(old, vm, keep) {
                 // 交换后 bank 持有的是换出的根。只有旧映射仍可恢复时才登记旧 vm，
                 // 否则下一次返回必须重建，不能凭槽中还留有页表就判为命中。
                 roots.exchange(bank);
-                self.parked[bank] = keep.then_some(old);
-            }
+                hit
+            } else {
+                false
+            };
             let space = roots.current();
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
             if restored {
@@ -1255,6 +1263,25 @@ impl<'a> Tasks<'a> {
         let realtime = self.slots[slot].scheduling.priority != 0
             || matches!(queue, DispatchQueue::LocalOrdinary { .. });
         self.rt_window.running(now, realtime);
+    }
+
+    // 仅能使用同一轮唤醒得到的快照。没有线程、实时任务或待处理信号时，
+    // 队列已经处于全局轮转，候选顺序与完整调度器的最后一步一致。
+    fn after_wake(&self, now: u64, ordinary: bool) -> Option<Dispatch> {
+        if !ordinary {
+            return self.next_ready(now);
+        }
+        // 本轮没有待处理信号，阻塞或停止的任务不会因信号变为可运行。
+        // 与 runnable 共用普通就绪条件，保留组停机和 vfork 的限制。
+        let slot = self
+            .rotated(self.turns.first(self.active))
+            .find(|&i| self.slots[i].scheduling.priority == 0 && self.unblocked(i))?;
+        Some(Dispatch {
+            slot,
+            queue: DispatchQueue::GlobalOrdinary,
+            preempt: false,
+            deadline: u64::MAX,
+        })
     }
 
     // 先给带致命信号的可运行任务处理退出的机会。返回的队列与截止时间一起
@@ -1380,16 +1407,24 @@ impl<'a> Tasks<'a> {
     // Recompute on every pass; no cached state survives a user dispatch.
     // 一次扫描同时处理已经满足的条件和仍在未来的截止时刻。刚唤醒一个任务
     // 并不意味着可以忽略其他等待者的定时器，后者仍会限制下一轮的运行时间。
-    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
+    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> WakeState {
         let mut sleep = None;
         let mut woke = self.expire_alarms(now);
         self.quiet
             .observe(files.local_poll_generation(), &self.readers);
         let io_generation = files.pipe_generation();
         self.quiet.forget_ordinary(self.active);
+        // 普通就绪任务已经通过优先级与信号检查。被暂存的等待者不可运行，
+        // 信号或调度属性变化会作废相应缓存。其余任务与本轮唤醒一起检查。
+        let mut ordinary = self.thread_start == LIMIT
+            && self.thread_end == LIMIT
+            && self.turns.queue == DispatchQueue::GlobalOrdinary
+            && self.slots[self.active].scheduling.priority == 0;
         for slot in self.events() {
             let signal_mask = self.slots[self.slots[slot].group].shared_pending.mask;
             let task = &mut self.slots[slot];
+            ordinary &=
+                task.scheduling.priority == 0 && (task.signals.pending.mask | signal_mask) == 0;
             if let State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } =
                 &mut task.state
                 && deadline.ticks <= now
@@ -1439,12 +1474,8 @@ impl<'a> Tasks<'a> {
                     }
                 }
                 State::PipeWait(seen) | State::RecordLockWait(seen) => seen != io_generation,
-                State::LocalIoWait(mut wait) => {
-                    // Unrelated pipes must not put this waiter back on the run queue.
-                    let ready = wait.changed(files);
-                    task.state = State::LocalIoWait(wait);
-                    ready
-                }
+                // 保留原地更新的 fd 代号，仍由实际端点决定是否就绪。
+                State::LocalIoWait(ref mut wait) => wait.changed(files),
                 State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
@@ -1466,9 +1497,9 @@ impl<'a> Tasks<'a> {
                         self.readers[slot] = None;
                         self.quiet.sleep(slot, true);
                     }
-                    State::LocalIoWait(w) if w.independent_poll(files) => {
+                    State::LocalIoWait(ref w) if w.independent_poll(files) => {
                         self.readers[slot] = w.reader_queue();
-                        self.quiet.sleep(slot, false)
+                        self.quiet.local_sleep(slot, self.readers[slot])
                     }
                     State::Sleeping(u64::MAX)
                         if task
@@ -1499,10 +1530,11 @@ impl<'a> Tasks<'a> {
             };
             sleep = Some(sleep.map_or(tick, |old: u64| old.min(tick)));
         }
-        (
+        WakeState {
             woke,
-            sleep.or_else(|| self.quiet.indefinite().then_some(u64::MAX)),
-        )
+            sleep: sleep.or_else(|| self.quiet.indefinite().then_some(u64::MAX)),
+            ordinary_only: ordinary,
+        }
     }
 
     // Before switching page tables, check the first timed event once.
@@ -1550,8 +1582,12 @@ impl<'a> Tasks<'a> {
                 return None;
             }
             self.rt_window.running(now, false);
-            let (_, sleep) = self.wake_waiters(now, files);
-            if let Some(next) = self.next_ready(now) {
+            let WakeState {
+                sleep,
+                ordinary_only,
+                ..
+            } = self.wake_waiters(now, files);
+            if let Some(next) = self.after_wake(now, ordinary_only) {
                 if self.near_fifo(sleep, &next, now, case_limit) {
                     continue;
                 }
@@ -2247,10 +2283,19 @@ pub(super) fn run(
         tasks.charge_dispatch(tasks.active, tasks.turns.queue, now);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
-        let (woke, sleep) = tasks.wake_waiters(now, fs.descriptors);
+        let WakeState {
+            woke,
+            sleep,
+            ordinary_only,
+        } = tasks.wake_waiters(now, fs.descriptors);
         // A default stop may target a thread blocked in a syscall. Retain its
         // original wait until another process continues the entire thread group.
-        tasks.take_job_stop();
+        let current = &tasks.slots[tasks.active];
+        // 定时器已经结算。在单核下一次切换、陷入或显式发信以前，没有新信号来源。
+        let pending = current.signals.pending.mask | tasks.slots[current.group].shared_pending.mask;
+        if pending != 0 {
+            tasks.take_job_stop();
+        }
         if !tasks.runnable(tasks.active) {
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
                 tasks.switch(next.slot, next.queue, &mut roots, fs.descriptors);
@@ -2258,16 +2303,15 @@ pub(super) fn run(
             }
             break;
         }
-        let selection = tasks.next_ready(now);
+        let selection = tasks.after_wake(now, ordinary_only && pending == 0);
         let peer = selection.filter(|next| next.slot != tasks.active);
         // Short CPU bursts in one process can finish before a sibling in
         // another address space runs at all. Bound contested ordinary
         // turns from the original dispatch, including inline syscalls.
-        // Only do this while the address spaces fit the parked roots.
-        // A larger working set pays a page-table rebuild per eviction
-        // and already shares turns between competing process families.
+        // 保留原有小进程组的调度阈值。可用页表容量只影响映射复用，
+        // 不应改变同一工作负载在不同物理内存大小下的时间片。
         let mut slice = hz / 100 / tasks.family_divisor;
-        if tasks.process_end <= STANDBY + 1
+        if tasks.process_end <= LOW_STANDBY + 1
             && tasks.turns.queue == DispatchQueue::GlobalOrdinary
             && let Some(next) = peer
             && next.queue == DispatchQueue::GlobalOrdinary
@@ -2330,10 +2374,12 @@ pub(super) fn run(
         // 读者被唤醒后可能同时收到信号。先消费上次留下的重试提示，只有就绪且
         // 线程和进程组均无待处理信号时，才考虑继续原来的驻留读。
         let retry_read = core::mem::take(&mut tasks.slots[active].retry_pipe_read)
-            && tasks.slots[active].state == State::Ready
+            && matches!(tasks.slots[active].state, State::Ready)
             && tasks.slots[active].signals.pending.mask == 0
             && tasks.slots[tasks.slots[active].group].shared_pending.mask == 0;
-        if let Err(sig) = tasks.deliver_active(hz, fs.descriptors) {
+        if pending != 0
+            && let Err(sig) = tasks.deliver_active(hz, fs.descriptors)
+        {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
             }
@@ -2356,18 +2402,17 @@ pub(super) fn run(
             && tasks.slots[active].wait_pgid.is_none()
             && tasks.slots[active].select_wait.is_none()
             && tasks.slots[active].unix_wait.is_none();
-        // A ready peer is already eligible and has a timer-backed quantum.
-        // Neither it nor a parent in wait4 needs a new pipe wake. With one
-        // local waiter recheck the actual queue on *every* transfer, even
-        // across dup/fork. Never batch at an outstanding reschedule point.
+        // 已就绪进程仍受原有时间片约束。只有私有匿名读端可以省去
+        // 逐个复查。动态等待者最多一个，每次传输都核对真实队列，
+        // 不根据 fd 号猜测 dup 或 fork 后的归属。保留所有重调度点。
         let mut observer = None;
         let inline_pipes = can_inline
             && matches!(tasks.slots[active].context.regs[11], 63 | 64)
             && !tasks.reschedule_after_dispatch
-            && tasks.process_end <= 8
+            && tasks.quiet.only_readers()
             && tasks.thread_start == LIMIT
             && tasks.thread_end == LIMIT
-            && tasks.used_slots().all(|i| {
+            && tasks.events().all(|i| {
                 if i == active {
                     return true;
                 }
@@ -2427,6 +2472,11 @@ pub(super) fn run(
                     tasks.charge_cpu(active, 0, constant_clock::ticks().wrapping_sub(entered_at));
                     continue;
                 }
+                if n != 0 {
+                    tasks
+                        .quiet
+                        .transferred(fs.descriptors.local_poll_generation(), false);
+                }
             }
         }
         tasks.rt_window.running(
@@ -2446,6 +2496,9 @@ pub(super) fn run(
         const NO_TRANSLATIONS: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
         let mut inline_tlb = NO_TRANSLATIONS;
         let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
+        // 只在本次陷阱直接返回外层时复用空管道快照。没有移动数据，
+        // 不修改 PC 和参数。恢复运行时仍须重新检查描述符和用户映射。
+        let mut empty_reader = None;
         let task_id = task.id;
         let mut paths = crate::vfs::PathWindow::new();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
@@ -2530,13 +2583,29 @@ pub(super) fn run(
                                 // buffers we cannot borrow stay with the dispatcher.
                                 if matches!(call, 63 | 64)
                                     && (1..=SHORT_IO_BYTES).contains(&len)
-                                    && fs.descriptors.anonymous_pipe(fd)
+                                    && let Some(queue) = fs.descriptors.anonymous_pipe_queue(fd)
                                 {
                                     if inline_pipes
+                                        && (!write || !tasks.quiet.watches(queue))
                                         && observer
                                             .is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd))
                                     {
-                                        return short_io(fs.descriptors, fd, ptr, len, write);
+                                        // 空管道仅记等待快照。非阻塞、EOF、权限和通知等例外仍由 VFS 处理。
+                                        if !write
+                                            && let Some(wait) = fs.descriptors.empty_pipe_wait(fd)
+                                        {
+                                            resident(ptr, len, true)?;
+                                            empty_reader = Some(wait);
+                                            return None;
+                                        }
+                                        let n = short_io(fs.descriptors, fd, ptr, len, write)?;
+                                        if n != 0 {
+                                            tasks.quiet.transferred(
+                                                fs.descriptors.local_poll_generation(),
+                                                write,
+                                            );
+                                        }
+                                        return Some(n);
                                     }
                                     return None;
                                 }
@@ -2714,7 +2783,11 @@ pub(super) fn run(
                 root_stop = Some(stop);
             }
             tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
-        } else if can_inline && let Some(io) = dispatch_pipe(fs.descriptors, id, args) {
+        } else if can_inline
+            && let Some(io) = empty_reader
+                .map(Err)
+                .or_else(|| dispatch_pipe(fs.descriptors, id, args))
+        {
             match io {
                 Ok(n) => {
                     task.complete_syscall(n as isize);
@@ -3136,7 +3209,7 @@ pub(super) fn run(
                     // 没有命中那些映射，恢复休眠任务时也不能直接沿用之前保存的页表。
                     if id == 233 && args[2] as i32 == 9 {
                         // MADV_REMOVE can affect aliases in parked address spaces.
-                        tasks.parked.fill(None);
+                        tasks.parked.clear();
                         suite_vm::invalidate_file(crate::vfs::FileInvalidation::Removed, space);
                     }
                     task.complete_syscall(result);
@@ -3149,11 +3222,7 @@ pub(super) fn run(
                         // protections before parking it during child-first
                         // handoff, so a later wake can restore it safely.
                         let vm = tasks.slots[child].vm;
-                        for entry in &mut tasks.parked {
-                            if *entry == Some(vm) {
-                                *entry = None;
-                            }
-                        }
+                        tasks.parked.invalidate(vm);
                         suite_vm::refresh(space);
                         forked += 1;
                         if tasks.slots[active].scheduling.priority == 0
@@ -3211,7 +3280,7 @@ pub(super) fn run(
                                 let elapsed = constant_clock::ticks().saturating_sub(start);
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
-                            tasks.parked.fill(None);
+                            tasks.parked.clear();
                             tasks.actions[task.group].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
@@ -3337,7 +3406,7 @@ pub(super) fn run(
                         }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             // Truncation may revoke an inactive file leaf.
-                            tasks.parked.fill(None);
+                            tasks.parked.clear();
                             suite_vm::invalidate_file(
                                 crate::vfs::FileInvalidation::Truncate(file, first),
                                 space,
