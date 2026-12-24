@@ -46,7 +46,10 @@ fn probe() -> bool {
 #[inline]
 pub(crate) unsafe fn try_pages<const SIZE: usize>(start: *mut u8) -> bool {
     const { assert!(SIZE > 0 && SIZE.is_multiple_of(crate::config::PAGE_SIZE)) };
-    if !ENABLED.load(Ordering::Relaxed) || !(start as usize).is_multiple_of(BLOCK) {
+    const { assert!(crate::config::PAGE_SIZE.is_multiple_of(8 * BLOCK)) };
+    if !ENABLED.load(Ordering::Relaxed)
+        || !(start as usize).is_multiple_of(crate::config::PAGE_SIZE)
+    {
         return false;
     }
     for base in (0..SIZE).step_by(8 * BLOCK) {

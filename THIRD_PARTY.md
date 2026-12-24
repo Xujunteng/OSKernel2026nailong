@@ -274,3 +274,9 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 ## 常驻路径窗口中的目录分类
 
 2026-12-24，B 使用 Codex 辅助。查阅 [OSuperBeauty 的内存目录查找](https://github.com/chaos-999/OSuperBeauty/blob/f1701d7445b44ea3ad60ce293417d4aa5a5e31d0/kernel/fs/ramfs.c#L128-L168) 对比重复查找开销。当前实现沿用本队已有的路径前缀窗口和目录索引，不引入外部代码、数据结构或依赖。只在同一次不可抢占的常驻窗口中记录父目录是否可能有合成条目，切换目录时重新分类。仍逐名检查设备、内核模块、补充运行库等条目。主机测试覆盖普通目录与设备目录交替、设备注册前后和创建冲突。
+
+## RV 独占普通页的可选整块清零
+
+2026-12-24，B 使用 Codex 辅助，依据 [RISC-V 缓存块操作规范](https://docs.riscv.org/reference/isa/unpriv/cmo.html) 独立实现。核对了 [QEMU 9.2.1 的设备树属性](https://github.com/qemu/qemu/blob/v9.2.1/hw/riscv/virt.c#L237-L240) 和 [OpenSBI 1.5.1 的环境配置](https://github.com/riscv-software-src/opensbi/blob/v1.5.1/lib/sbi/sbi_hart.c#L118)。没有复制上游代码，也没有引入依赖。
+
+当前仅用于单核比赛入口。设备树声明 Zicboz 和 64 字节块大小后，在启动 hart 上用独占临时页验证 S 态许可、目标内容及前后边界。仅对指定指令处的非法指令异常回退，其他异常交回原入口。仅对尚未发布的物理帧和已保留的内核栈整页清零，保护页、设备内存和任意用户地址均不在范围内。设备树属性缺失、块大小不符、启动自检失败或地址不符合页对齐约束时保留原清零实现。
