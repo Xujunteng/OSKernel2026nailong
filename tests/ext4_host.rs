@@ -13085,6 +13085,59 @@ fn memory_devices_fall_back_while_watched() {
 }
 
 #[test]
+fn resident_parent_rechecks_synthetic_names_across_directory_changes() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let mut paths = vfs::PathWindow::new();
+    let cwd = -100isize as usize;
+    let read = [cwd, 0, 0, 0, 0, 0];
+    let create = [cwd, 0, 0o302, 0o600, 0, 0];
+    // 先用正常路径唤入根目录元数据，再交替切换普通目录和有设备的目录。
+    HostUser::store(0, b"/dev/null\0").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 256, 0, 0, 0]),
+        0
+    );
+    // 未注册设备时应照常返回 ENOENT。这里只测试名称解析，不读取设备。
+    assert_eq!(
+        f.resident_path::<HostUser>(&mut paths, 56, read, "/dev/urandom", (1, 0)),
+        Some(-2isize as usize)
+    );
+    paths.clear();
+    f.attach_entropy(Some(|_| panic!("lookup must not read device data")));
+    for clear in [false, true] {
+        for name in ["/dev/zero", "/dev/null", "/dev/rtc0", "/dev/urandom"] {
+            if clear {
+                paths.clear();
+            }
+            for absent in ["/tmp/zero", "/tmp/rtc0", "/dev/absent"] {
+                assert_eq!(
+                    f.resident_path::<HostUser>(&mut paths, 56, read, absent, (1, 0)),
+                    Some(-2isize as usize),
+                    "{absent}"
+                );
+            }
+            // 同一目录内的普通文件未命中，不能据此推断设备也不存在。
+            for args in [read, create] {
+                assert_eq!(
+                    f.resident_path::<HostUser>(&mut paths, 56, args, name, (2, 0)),
+                    None,
+                    "{name}"
+                );
+            }
+            paths.clear();
+            HostUser::store(0, format!("{name}\0").as_bytes()).unwrap();
+            assert_eq!(f.syscall::<HostUser, _>(&mut fs, 56, create), -17);
+        }
+    }
+}
+
+#[test]
 fn resident_path_stat_rechecks_leaves_permissions_and_live_inode_attributes() {
     use vfs::User;
     let mut image = sample();
