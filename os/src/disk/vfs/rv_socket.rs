@@ -171,6 +171,7 @@ impl SocketFile {
         if !send && flags & 1 != 0 && self.kind == Kind::Stream {
             return Err(EINVAL);
         }
+        // 先拒绝不支持的接收标志，再访问队列。应用在 EOPNOTSUPP 后仍可用普通 recv 读取原数据。
         let allowed = MSG_DONTWAIT
             | if send {
                 MSG_NOSIGNAL

@@ -191,6 +191,8 @@ impl Image {
                 .copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
             stack.count += 6;
         }
+        // 动态执行时，AT_BASE（7）标识解释器基址，AT_ENTRY（9）仍指向主程序。
+        // 解释器完成重定位后依靠后者移交控制，不能在这里填入首次进入用户态的 PC。
         let aux = [
             6,
             runtime_page_size,

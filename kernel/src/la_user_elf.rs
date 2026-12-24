@@ -249,6 +249,7 @@ impl<'a> Program<'a> {
         };
         let loader = if let Some(name) = interp {
             let bytes = read_interpreter(name)?;
+            // 在主程序和预留区确定之后再约束解释器的位置，防止两份映像选中重叠的地址范围。
             let minimum = layout.stack_bottom.max(VM_BASE + VM_BYTES);
             let ld = linux_elf::parse_interpreter_for(bytes, abi, minimum).map_err(|_| -80isize)?; // ELIBBAD
             Some(Object {

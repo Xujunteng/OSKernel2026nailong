@@ -370,6 +370,7 @@ impl Signals {
         {
             return error;
         }
+        // 旧掩码复制失败时前面已返回，调用方仍按原掩码接收信号。
         self.restore_mask(next);
         0
     }
