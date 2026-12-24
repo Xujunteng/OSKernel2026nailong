@@ -2,9 +2,14 @@
 
 按北京时间记录进入 `main` 的变化，最新在前。每节链接到当日最后一次合入后的源码。分支工作按集成结果归并，避免把移植、重提和冲突解决重复计数。
 
-**整理范围**　从初始提交到 [15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)，核对主线可达的 804 个提交、58 个第一父链节点及当时全部 153 个 PR。96 个 PR 被合并到各自目标分支，53 个关闭未合并，4 个仍开放。是否进入主线以提交历史为准，关闭的提案可能已有替代实现。[#152](https://github.com/Xujunteng/OSKernel2026nailong/pull/152)、[#153](https://github.com/Xujunteng/OSKernel2026nailong/pull/153)、[#154](https://github.com/Xujunteng/OSKernel2026nailong/pull/154)、[#155](https://github.com/Xujunteng/OSKernel2026nailong/pull/155) 未列为当时已交付功能。
+**首次整理范围**　从初始提交到 [15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)，核对主线可达的 804 个提交、58 个第一父链节点及当时全部 153 个 PR。96 个 PR 被合并到各自目标分支，53 个关闭未合并，4 个仍开放。是否进入主线以提交历史为准，关闭的提案可能已有替代实现。[#152](https://github.com/Xujunteng/OSKernel2026nailong/pull/152)、[#153](https://github.com/Xujunteng/OSKernel2026nailong/pull/153)、[#154](https://github.com/Xujunteng/OSKernel2026nailong/pull/154)、[#155](https://github.com/Xujunteng/OSKernel2026nailong/pull/155) 未列为当时已交付功能。
 
-## 本次文档与规范整理
+## 2026-12-24　文档复核
+
+- 根据保存的 32 行线程记录复算四组延迟，给出复算命令。把平台分项、时钟对照和待验证的边界写入总报告。
+- 补全正式构建的工具要求、容器产物导出和启动失败检查。附录增加送测后映射与预读回归入口。未变更内核或产生新的平台成绩。
+
+## 2026-12-24　[设计报告合稿与源码注释 #157](https://github.com/Xujunteng/OSKernel2026nailong/pull/157)
 
 - 将平台、用户程序和存储分稿合为[一份设计报告](docs/design.md)，把 AI 使用与核验放在第七章。保留原始测试记录并增加[索引](docs/README.md)。
 - 重写[构建和复现入口](README.md)，补齐[依赖清单](docs/dependencies.md)、Rust 格式配置、裸指针约束与跨模块注释。本次没有新增平台成绩。

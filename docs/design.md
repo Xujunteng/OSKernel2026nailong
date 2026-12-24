@@ -2,7 +2,7 @@
 
 最后的奶龙队　2026 年全国大学生计算机系统能力大赛  
 操作系统设计赛中西部与华南区域赛　OS 内核实现赛道  
-2026 年 12 月 24 日　[主线快照 15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)
+2026 年 12 月 24 日　[复核基线 4408d353](https://github.com/Xujunteng/OSKernel2026nailong/tree/4408d35331f4d9b405a66dc466a0554ac1b9560b)
 
 ## 摘要
 
@@ -32,11 +32,34 @@
 
 *图 1-1　RV64 与 LA64 的请求路径。公共源码分别编译，运行状态由两个内核独立持有。*
 
+两端各自生成一份内核 ELF。文件系统、调度和设备驱动都在内核态执行。共享源码在构建时分别编入两个目标，运行时各自维护任务表、页缓存和时钟。以下三处最能看清共享逻辑与架构实现的分工。
+
+表 1-1　同一项操作在公共代码和平台代码之间的交接
+
+| 操作 | 公共约定 | 两端各自负责什么 |
+| --- | --- | --- |
+| 执行盘内程序 | [脚本发现](../os/src/disk/suite/official.rs)保留工作目录和运行库，[ELF 校验](../os/src/mm/linux_elf.rs)检查装载布局。 | RV64 在进程地址空间建立映射，LA64 将程序和解释器放入[私有映像](../kernel/src/la_user_elf.rs)。 |
+| 等待多个地址 | [等待向量](../common/linux_waitv.rs)先校验所有描述符，保留每个地址在原数组中的下标。 | 各端从当前用户页读取等待字，挂起任务，唤醒时退出整组等待。第 3.5 节给出两端结果差异。 |
+| 读取普通文件 | [文件层](../os/src/disk/vfs.rs)处理打开对象、偏移与实际传输量。 | 两端分别校验目标页并保持映射有效。任何一端都不能把快速路径回退解释成读到文件尾。 |
+
 ### 1.3　以一次启动为例
 
-两个入口都把盘上发现的脚本交给 `official::run`。它逐项调用各架构的执行函数，等待退出或超时，再开始下一项。平台负责把扇区交给存储层，VFS 提供文件内容，装载器建立用户映射，调度器接管首个上下文。第 4、5 章分别展开用户程序与存储实现。
+两个入口都把盘上发现的脚本交给 `official::run`。它逐项调用各架构的执行函数，等待退出或超时，再开始下一项。平台负责把扇区交给存储层，虚拟文件系统（VFS）提供文件内容，装载器建立用户映射，调度器接管首个上下文。第 4、5 章分别展开用户程序与存储实现。
 
-**证据与版本。** 平台及存储设计以 `8057545c` 为起点。用户程序核对到 `4e480d20`，带注释的源码链接固定在 `1810fb05`。第 6 章单独标注送测版本，后续合入的优化列在 6.5 节。早期原型和整合顺序见[变更记录](../CHANGELOG.md)。
+**证据与版本。** `4408d353` 是本次文档复核基线，未取得该提交的新平台成绩。 平台及存储设计以 `8057545c` 为起点。用户程序核对到 `4e480d20`，带注释的源码链接固定在 `1810fb05`。第 6 章单独标注送测版本，后续合入的优化列在 6.5 节。早期原型和整合顺序见[变更记录](../CHANGELOG.md)。
+
+### 1.4　从入口追到一次陷入
+
+RV64 从[内核入口](../os/src/main.rs)进入[盘内任务](../os/src/task/disk_suite.rs)。陷入和返回见[跳板汇编](../os/src/trap/trap.S)，缓冲区检查见[页表实现](../os/src/mm/page_table.rs)。LA64 从[内核入口](../kernel/src/main.rs)进入[盘内程序](../kernel/src/la_firstcase.rs)，状态切换见[陷入汇编](../kernel/src/la/trap.S)，缺页处理见[映射管理](../kernel/src/la_suite_vm.rs)。
+
+表 1-2　按问题选择复核版本
+
+| 版本 | 适合核对 | 原始材料 |
+| --- | --- | --- |
+| 8057545c | 原盘脚本、等待向量、调度和演示录像。 | [平台节选](a-platform-evidence.md)保留行号与摘要。演示另用独立小盘。 |
+| e295f004 | 第 6.1 节的团队成绩及提交来源。 | [成绩核对](b-user-evidence.md)记录平台时间、源码和分项。 |
+| 4e480d20 与 1810fb05 | 送测后的主线与 B 的注释提交。 | 双架构功能事件相同，整份 ELF 摘要不同，指令段摘要一致。 |
+| 4408d353 | 第一次总稿与补充注释后的项目快照。 | [合并记录](https://github.com/Xujunteng/OSKernel2026nailong/pull/157)可核对改动范围。未沿用前版分数。 |
 
 <a id="boot"></a>
 
@@ -58,10 +81,12 @@
 宿主还需要 C 链接器、patch、RISC-V 交叉 GCC 与 glibc 开发头、LoongArch 交叉 GCC。版本及环境变量见[环境说明](environment.md)。开发验证会重写根目录同名文件。若要留存比赛产物，先完成开发验证，最后执行下面的正式构建。
 
 ```bash
+set -eu
+git rev-parse HEAD
 export RUSTUP_TOOLCHAIN=nightly-2025-05-20
 export CARGO_NET_OFFLINE=true
 rustc -Vv
-make -j2 official-rv official-la
+make -j2 official-rv official-la NAILONG_BUILD_PROFILE=official
 readelf -h kernel-rv kernel-la
 sha256sum kernel-rv kernel-la
 ```
@@ -76,7 +101,7 @@ docker build --build-arg SOURCE_REV="$(git rev-parse HEAD)" \
 docker run --rm --network=none nailong-build make all
 ```
 
-本次只核对了容器配方与构建入口，未重新制镜。第 6 章数据取自本机 QEMU 9.2.1，RV64 用默认固件，串口显示 OpenSBI v1.5.1。两套环境的固件与仿真器版本须分别记录。
+上例在临时容器中验证编译，退出后产物随容器移除。保留 ELF 的命令见[环境说明](environment.md)。此次核对了容器配方，未重新制镜。第 6 章的历史盘与演示数据取自本机 QEMU 9.2.1，RV64 用默认固件，串口显示 OpenSBI v1.5.1。两套环境的固件与仿真器版本须分别记录。
 
 **复现时先排除旧产物。** RV64 和 LA64 分别在 target/official-rv 与 target/official-la 下编译，再复制到仓库根目录。若刚执行过教学或定向构建，应重新执行两个 official 目标，并把 ELF 摘要与串口日志一起存档。只看文件名，无法排除测试启动了上一轮内核。
 
@@ -443,6 +468,8 @@ A 定位到 LS7A 启动校时环节，B 在 [PR #135](https://github.com/Xujunte
 
 从该次记录下载的源码包指向 [GitLab 96f90188](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/96f90188742b5d6d69cd756f2d43d25dc1f91f03)。除 Git 元数据外，包内全部 1,838 个文件与 [e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) 的跟踪文件逐一比对，路径、内容和可执行标记均一致。本次评测对应 #148，成绩不包含主线后来合入的 #149 至 #151。
 
+12 月 23 日至 24 日，两次平台记录的增量如下。基础四组增加 4 分，六项性能增加 119.0038 分，合计增加 123.0038 分。LTP 的平台明细从 23,568 变为 30,080，但按总分反推，两轮计入值均为 1000 分。下表仅展开用户程序与网络相关的三组。其余三组在本轮合计约 431.7091 分，由六组合计减去下表小计得到，不据此推算单组成绩。
+
 **表 6-1　12 月 24 日正式评测的三个性能组，单位为分**
 
 | 测试组 | LA glibc | RV glibc | LA musl | RV musl | 合计 |
@@ -474,7 +501,9 @@ LA、RV 分别代表 LA64 和 RV64。各行各列均从平台原值独立舍入�
 | e295f004 | 558.9844 | 660.0716 | +101.0872 |
 | 同一参数更换源码 | +17.7924 | +9.1268 | |
 
-固定时钟条件后，两个版本的差值随参数变化。换代码与换时钟之间存在交互，不能把两个差值简单相加。完整核对过程见[双架构验证记录](b-user-evidence.md)。
+固定 shift=3 时，换源码增加 17.7924 分。固定 shift=1 时只增加 9.1268 分，两者相差 8.6656 分。以旧版 shift=3 为起点，先换源码再改时钟得到 17.7924 + 101.0872 = 118.8796 分。反过来先改时钟再换源码，109.7528 + 9.1268 也得到相同的端点差。若把两条都从旧版 shift=3 出发的增量直接相加，会高估端点差 8.6656 分。
+
+以上是本地历史盘上六项性能的中位数差。每格只有三轮，不能单独估计某项优化的稳定收益，也不能据此倒推赛事平台的全部变化。平台分组及复核方法见[双架构验证记录](b-user-evidence.md)。
 
 ### 6.2　动态 musl 程序的双架构对照
 
@@ -524,7 +553,7 @@ LA、RV 分别代表 LA64 和 RV64。各行各列均从平台原值独立舍入�
 | LA64 | musl | 8/8 | 1,356.750 | 1,866 |
 | LA64 | glibc | 8/8 | 791.250 | 1,089 |
 
-每组取 8 条线程记录，先检查样本数 C 大于零，再将各线程 Max 等权平均。四组均有 Hackbench 终止成功和用时输出。LA64 musl 中单线程最大值达到 1,866 微秒，说明采样完整仍可能伴随较高调度延迟。单轮数据不足以估计稳定收益或长尾分布。
+每组取 8 条线程记录。按表中顺序，32 行串口数据的分组样本总数分别为 3648、3648、3648、3646。所有线程的 C 均大于零。以 RV64 musl 为例，8 个 Max 合计 3983 微秒，除以 8 得到 497.875 微秒。这是线程最大值的等权平均，不能当成所有唤醒的平均延迟。原始行号和[复算方法](a-platform-evidence.md)可在不启动 QEMU 的情况下核对。四组均有 Hackbench 终止成功和用时输出。LA64 musl 中单线程最大值达到 1,866 微秒，说明采样完整仍可能伴随较高调度延迟。单轮数据不足以估计稳定收益或长尾分布。
 
 #### 组超时和宿主回归
 
@@ -545,6 +574,10 @@ LA、RV 分别代表 LA64 和 RV64。各行各列均从平台原值独立舍入�
 
 历史盘两端均有 20 个脚本退出 0，分母为每端 24 个脚本。一次脚本执行可能包含多个断言。TCONF 表示条件不具备，组超时也无法推出其中每条断言的结果。详见[带原行号的串口节选](a-platform-evidence.md)。
 
+#### 从一个失败返回值判断支持范围
+
+两端动态 musl 演示都留下了 `first enosys 283`。对应的 `membarrier` 没有实现。演示进程仍能退出 0，只说明这次执行继续到了终点。表 4-6 中的 `MSG_WAITALL` 则是另一个层次的问题。调用到达了接收接口，内核拒绝该标志并返回 `EOPNOTSUPP`，后续普通读取仍能得到完整的 PING。把两者混记为“网络通过”，就无法区分缺失的系统调用、未支持的参数和已验证的数据传递。
+
 ### 6.5　送测后合入的改动
 
 表 6-6　后续实现与局部验证
@@ -556,6 +589,19 @@ LA、RV 分别代表 LA64 和 RV64。各行各列均从平台原值独立舍入�
 | [#151](https://github.com/Xujunteng/OSKernel2026nailong/pull/151) | LA 分区间释放映射。对齐单块读复用 64 KiB 窗口，遇盘尾或不满足对齐时回退。 | 指定缺页场景每次读请求由 381 降至 368，不能外推整个测试组。 |
 
 这些数字取自相应 PR 的本地对照。正式成绩仍对应第 6.1 节的版本。
+
+### 6.6　还有哪些结论需要验证
+
+下表区分已经观察到的现象与下一次需要采集的证据。优先保留能推翻判断的反例，例如返回码为零但组内有用例跳过，或页表回收更快但共享文件内容发生变化。
+
+表 6-7　可复查的边界与下一轮判据
+
+| 场景 | 现有证据的边界 | 下一轮如何判断 |
+| --- | --- | --- |
+| RV64 向量等待 | 旧盘两套库均因内核版本条件跳过。宿主用例覆盖参数校验，尚不能说明用户态唤醒成功。 | 独立运行实际等待和唤醒，分别检查返回下标、值不匹配和超时。原盘结果继续保留 TCONF。 |
+| LTP、UnixBench | 历史盘两端各有四个脚本超时。正式串口有截断，不能据此认定停止位置相同。 | 固定镜像、时钟和组预算，记录最后完成项、正在执行项及退出原因，区分组预算耗尽与单项等待。 |
+| LA64 唤醒延迟 | P8 每线程均有样本，musl 的单线程最高值仍为 1866 微秒。 | 用相同负载多次冷启动。逐轮报告 C、Max 和负载退出状态，先排除未实际运行的线程。 |
+| 映射与预读 | #149 至 #151 有局部结果，未包含在 2754.1138 分中。 | 先按附录 B 验证映射隔离、截断及缓存失效，再在同一时钟下比较延迟与读请求数。 |
 
 <a id="ai-tools"></a>
 
@@ -628,6 +674,18 @@ LA、RV 分别代表 LA64 和 RV64。各行各列均从平台原值独立舍入�
 
 12 月 24 日，团队要求 OpenAI Codex（GPT-6 系列，本轮未获取精确客户端构建号）对照提交和 PR，合并三份材料、整理版本和依赖、绘制流程图并补充源码说明。整合时分别核对正式记录和本地实验，检查引用路径、分项计算及注释差异。本次编辑未产生新的平台成绩或运行日志。人工复核可从第 6 章的提交号、原始事件和平台轮次逐项回查。
 
+### 7.5　如何复核工具给出的结论
+
+表 7-3　按原始证据判断是否采纳
+
+| 任务与初始判断 | 与判断冲突的证据 | 团队采用的处理 |
+| --- | --- | --- |
+| A · 按脚本的 FAIL 字样筛查失败 | [串口节选](a-platform-evidence.md)中 LA64 行 30033 为 TPASS，行 30041 仍打印 FAIL，末尾状态为 0。 | 对照用例输出和退出码。RV64 同一用例的状态为 32，按 TCONF 单列。 |
+| B · 假设 MSG_WAITALL 可读满 | [演示记录](b-user-evidence.md)中该调用返回 −1，错误码为 95。后续普通读取仍可取回原数据。 | 在表 4-6 中保留失败，区分不支持的标志与流中数据丢失。 |
+| C · 尝试减少向量状态保存 | [联合调试记录](https://github.com/Xujunteng/OSKernel2026nailong/pull/129)中首个错误出现在偏移 31，去掉网络后仍能复现。 | 保留全部 LSX 状态。第 5.3 节同时记录字节正确性和每组操作增加的 464 ns。 |
+
+本轮文档复核同样使用 OpenAI Codex（GPT-6 系列）。任务是对照规则、原始记录和代码入口，复算表 6-2 与 6-4，并验证复现命令遇到失败时如何退出。未保存的历史模型编号不由当前客户端推断。工具生成的文字与命令由团队在最终交付时确认，原始测试的署名、第三方许可及代码归属见第 8 章。
+
 <a id="sources"></a>
 
 ## 8　来源、许可与团队分工
@@ -690,9 +748,14 @@ A 提供平台启动、陷入、调度与设备支持，C 提供比赛盘和虚�
 
 ### A.1　按联调参数运行历史盘
 
-在仓库根目录放置已构建内核，将两个原始镜像放在当前目录或修改下方文件路径。使用 QEMU 9.2.1 和 Bash，依次运行。RV64 默认固件版本应由串口确认。本地未设置宿主端口转发，未挂辅助盘。快照用于保护原盘，不能用此命令验证跨启动持久化。
+要复查第 6.3 节，使用 `8057545c` 源码和 [pre-20250615 镜像](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)，按[平台记录](a-platform-evidence.md)核对解压后的镜像摘要。在仓库根目录放置两份正式内核和两个原始镜像。以下 Bash 命令使用 QEMU 9.2.1，保留联调时的 shift=3。第 6.1 节的正式启动行是 shift=1。RV64 默认固件版本应由串口确认。本地未设置宿主端口转发，未挂辅助盘。快照用于保护原盘，不能用此命令验证跨启动持久化。
 
 ```bash
+set -eu
+rv=0
+la=0
+logdir=$(mktemp -d)
+echo "Logs: $logdir"
 args=(-m 1G -nographic -smp 1 -no-reboot
       -icount shift=3,align=off,sleep=off
       -rtc base=utc,clock=vm)
@@ -701,19 +764,26 @@ timeout -k 4s 7200s qemu-system-riscv64 -machine virt -kernel kernel-rv \
   -drive file=sdcard-rv.img,if=none,format=raw,id=x0,snapshot=on \
   -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
   -device virtio-net-device,netdev=net -netdev user,id=net \
-  > rv-official.log 2>&1
-echo "RV64 exit $?"
+  > "$logdir/rv.log" 2>&1 || rv=$?
+echo "RV64 exit $rv"
 timeout -k 4s 7200s qemu-system-loongarch64 -kernel kernel-la "${args[@]}" \
   -drive file=sdcard-la.img,if=none,format=raw,id=x0,snapshot=on \
   -device virtio-blk-pci,drive=x0 \
   -device virtio-net-pci,netdev=net0 -netdev user,id=net0 \
-  > la-official.log 2>&1
-echo "LA64 exit $?"
+  > "$logdir/la.log" 2>&1 || la=$?
+echo "LA64 exit $la"
+[ "$rv" -eq 0 ] && [ "$la" -eq 0 ] || exit 1
+for log in "$logdir/rv.log" "$logdir/la.log"; do
+  grep -F '[contest] finished all 24 scripts' "$log" || exit 1
+done
 ```
+
+两端各自保留日志。返回 124 通常表示宿主限时已到，与内核日志里单个脚本的 timeout 分开判断。最后一项检查仅适用于这对历史镜像。若更换测试盘，应重新核对发现的脚本数量。即使这个检查通过，也须查看各脚本及子用例的状态。
 
 ### A.2　独立复查四组边界条件
 
 ```bash
+set -eu
 mkdir -p build
 for f in common/{rt_window,linux_waitv}.rs \
          os/src/mm/suite_root.rs kernel/src/la/rtc.rs
@@ -725,18 +795,16 @@ done
 
 同目录 [a-platform-evidence.md](a-platform-evidence.md) 保留测试盘和 ELF 的完整 SHA-256、串口原行号、两版向量等待结果与宿主测试名。P8 的四段起点分别为 RV64 第 4658、4713 行和 LA64 第 4445、5299 行。先核对脚本所属运行库，再读 C 和 Max 列。四个原始文件摘要可用 sha256sum 复查。
 
-### A.3　定位关键路径
-
-RV64 从 `os/src/main.rs` 进入 `os/src/task/disk_suite.rs`。陷入和返回见 `os/src/trap/trap.S`，缓冲区检查见 `os/src/mm/page_table.rs`。LA64 从 `kernel/src/main.rs` 进入 `kernel/src/la_firstcase.rs`，状态切换见 `kernel/src/la/trap.S`，缺页处理见 `kernel/src/la_suite_vm.rs`。
-
 <a id="storage-tests"></a>
 
 ## 附录 B　存储回归与测试盘
 
+### B.1　宿主端的文件系统断言
+
 在仓库根目录使用项目固定的 Rust 工具链。以下命令从[宿主测试](../tests/ext4_host.rs)选取独立用例，使用合成数据，无需启动 QEMU。
 
 ```bash
-set -eu
+set -euo pipefail
 mkdir -p build
 rustc +nightly-2025-05-20 --edition=2024 --test tests/ext4_host.rs -o build/c-storage-tests
 for case_name in \
@@ -748,6 +816,7 @@ for case_name in \
   shared_mapping_consistency_truncate_drop_caches_and_unlink \
   ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing
 do
+  build/c-storage-tests --list --exact "$case_name" | grep -Fx "$case_name: test"
   build/c-storage-tests --exact "$case_name" --test-threads=1
 done
 ```
@@ -756,4 +825,16 @@ done
 
 需要核对可写 ext2 时，先安装 e2fsprogs，再执行 `build/c-storage-tests --exact stage4b_ext2_writable_files_truncate_remount_and_e2fsck`。它会在 `build/c-stage4/ext2-4b/` 重建测试镜像，覆盖 1 KiB 和 4 KiB 块的写入、截断、重挂载和一致性检查。勿在该目录存放原盘。
 
-实盘复核使用 [README](../README.md) 中的历史镜像配置，分别运行 `make smoke-disk SD_IMAGE="$RV_IMG"` 和 `make smoke-la-disk LA_IMAGE="$LA_IMG"`，两个变量指向相应架构的固定历史镜像绝对路径。核对镜像摘要、串口实读内容和宿主只读导出结果。宿主用例不能替代设备验证，读盘验证也不能替代赛方完整功能与性能记录。
+### B.2　送测后改动的定向复查
+
+对 #149 至 #151，可在已有的宿主测试二进制上检查 LA64 预读窗口，再用[虚拟内存回归脚本](../scripts/test-b-vm-reap.sh)核对两端的内核行为。后者需要正式内核、两套交叉 GCC、mke2fs、QEMU 及 RV64 固件。脚本生成独立合成盘，默认使用根目录的两份内核。
+
+```bash
+set -eu
+build/c-storage-tests la_window::tests:: --test-threads=1
+sh scripts/test-b-vm-reap.sh both
+```
+
+窗口测试应运行两项，覆盖对齐、盘尾、逆序读取和写入失效。来宾测试要看两端的 `file mapping lifetime passed` 与脚本退出 0，并核对 LA64 的共享文件截断和 RV64 的私有写入。若只指定 `--build-only`，脚本只编译探针，不会启动内核。这里给出复查方法，未将这些步骤计为本轮新测结果。
+
+实盘只读对照见[历史镜像命令](../README.md)。核对镜像摘要、串口实读内容和宿主导出，单项通过不能替代整机评测。
