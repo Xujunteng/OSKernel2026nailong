@@ -116,6 +116,32 @@ impl PageBits {
         self.words[i / 64] |= 1 << (i % 64);
     }
 
+    // 仅更新半开区间覆盖的位。末尾不足一字时保留两侧邻页的原值。
+    fn set_range(&mut self, range: Range<usize>, present: bool) {
+        if range.is_empty() {
+            return;
+        }
+        let first = range.start / 64;
+        let last = (range.end - 1) / 64;
+        if present {
+            self.end = self.end.max(last + 1);
+        }
+        for i in first..=last {
+            let lower = if i == first { range.start % 64 } else { 0 };
+            let upper = if i == last {
+                63 - (range.end - 1) % 64
+            } else {
+                0
+            };
+            let mask = (u64::MAX << lower) & (u64::MAX >> upper);
+            if present {
+                self.words[i] |= mask;
+            } else {
+                self.words[i] &= !mask;
+            }
+        }
+    }
+
     fn remove(&mut self, i: usize) {
         self.words[i / 64] &= !(1 << (i % 64));
     }
@@ -703,19 +729,28 @@ impl Pages {
             }
             return;
         }
-        for va in range.step_by(PAGE) {
-            let index = (va - BASE) / PAGE;
-            let slot = &mut self.slots[index];
-            if matches!(slot, Backing::Empty) {
+        let mut index = (range.start - BASE) / PAGE;
+        let end = (range.end - BASE) / PAGE;
+        while index < end {
+            if matches!(self.slots[index], Backing::Empty) {
+                index += 1;
                 continue;
             }
-            let _ = space.unmap_user(va);
-            if let Backing::Shm(_, attach) = *slot {
-                frames.shm.unmap_page(frames.task, attach, frames.refs);
+            // 只撤销连续、由当前映射实际拥有的槽。空洞上的其他映射必须保留。
+            let first = index;
+            index += 1;
+            while index < end && !matches!(self.slots[index], Backing::Empty) {
+                index += 1;
             }
-            slot.release(frames.refs, files);
-            self.resident.remove(index);
-            self.mapped.remove(index);
+            space.unmap_user_range(BASE + first * PAGE..BASE + index * PAGE);
+            for slot in &mut self.slots[first..index] {
+                if let Backing::Shm(_, attach) = *slot {
+                    frames.shm.unmap_page(frames.task, attach, frames.refs);
+                }
+                slot.release(frames.refs, files);
+            }
+            self.resident.set_range(first..index, false);
+            self.mapped.set_range(first..index, false);
         }
     }
 
@@ -1386,9 +1421,10 @@ pub(super) fn syscall(
                         }),
                     );
                 } else {
-                    for index in start..start + count {
-                        pages.set(index, Backing::PendingFile(slot));
-                    }
+                    // reset_range 已清空旧的物理映射。文件槽只登记所有权，
+                    // 访问权限与实际页引用仍在首次缺页时逐页检查。
+                    pages.slots[start..start + count].fill(Backing::PendingFile(slot));
+                    pages.resident.set_range(start..start + count, true);
                 }
                 Ok(())
             }),

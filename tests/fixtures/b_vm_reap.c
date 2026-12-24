@@ -627,7 +627,6 @@ static void heap_guard(void) {
     SAY(ARCH " heap guard passed\n");
 }
 
-#ifdef __riscv
 // 文件映射可以跨分配批次，但每页的写时复制、缓存引用和释放必须独立。
 static void file_mapping_lifetime(void) {
     enum { P = 4096, N = 129, OFF = 2 * P };
@@ -674,6 +673,14 @@ static void file_mapping_lifetime(void) {
     CHECK(SYS(68,fd,edge+P,1,0,0,0) == -14);
     CHECK(SYS(226,edge+P,P,1,0,0,0) == 0);
     for (int j=0; j<67; j++) CHECK(a[j*P+7] == j+1);
+    CHECK(a[-1] == 91 && a[67*P] == 92);
+    // 解除有空洞的整段，再覆盖其中一段，检查边界外的匿名页不受影响。
+    CHECK(SYS(215,start+2*P,4*P,0,0,0,0) == 0);
+    CHECK(SYS(215,start+63*P,2*P,0,0,0,0) == 0);
+    CHECK(a[P+7] == 2 && a[6*P+7] == 7 && a[65*P+7] == 66);
+    CHECK(SYS(215,start,67*P,0,0,0,0) == 0);
+    CHECK(SYS(222,start+P,65*P,1,0x12,fd,OFF+P) == start+P);
+    CHECK(a[P+7] == 2 && a[64*P+7] == 65 && a[65*P+7] == 66);
     CHECK(a[-1] == 91 && a[67*P] == 92);
     CHECK(SYS(215,arena,4L<<20,0,0,0,0) == 0);
     // 初始可写的私有映射在 fork 后独立，写入共享映射要能从文件读回。
@@ -734,9 +741,10 @@ static void file_mapping_lifetime(void) {
     CHECK(p[63*P+7] == 64 && s[32*P+7] == 205);
     CHECK(SYS(215,sh,N*P,0,0,0,0) == 0);
     CHECK(SYS(215,pv,N*P,0,0,0,0) == 0);
-    SAY("RV file mapping lifetime passed\n");
+    SAY(ARCH " file mapping lifetime passed\n");
 }
 
+#ifdef __riscv
 // Repeated transfers can take the resident window. Exercise a two-page
 // buffer and the ordinary short-transfer fallback at an inaccessible page.
 static void file_buffers(void) {
@@ -829,8 +837,8 @@ void _start(void) {
     leader_exit();
     stack_lifetime();
     many_workers();
-#ifdef __riscv
     file_mapping_lifetime();
+#ifdef __riscv
     file_buffers();
     wide_private();
     discard_private();
