@@ -4,7 +4,15 @@
 use super::*;
 
 impl Tasks<'_> {
+    pub(super) fn unblocked(&self, slot: usize) -> bool {
+        let t = &self.slots[slot];
+        matches!(t.state, State::Ready) && !t.vfork_wait && !self.slots[t.group].stopped
+    }
+
     pub(super) fn runnable(&self, slot: usize) -> bool {
+        if self.unblocked(slot) {
+            return true;
+        }
         let task = &self.slots[slot];
         if task.vfork_wait || !task.state.is_live() || matches!(task.state, State::Exited(_)) {
             return false;
@@ -13,9 +21,6 @@ impl Tasks<'_> {
         let shared = group.shared_pending.mask;
         if group.stopped {
             return task.signals.kill_pending(shared);
-        }
-        if task.state == State::Ready {
-            return true;
         }
         if task.signals.pending.mask | shared == 0 {
             return false;

@@ -8,6 +8,8 @@ use core::ops::Range;
 #[derive(Clone, Copy)]
 pub(crate) struct Parked<const N: usize> {
     masks: [u64; N],
+    readers_only: bool,
+    reader_queues: u64,
     ordinary: [u64; N],
     // Subsets of ordinary. Account for a burst of forked leaders without
     // loading every Task on every switch. Thread slots are never leaders.
@@ -22,6 +24,8 @@ impl<const N: usize> Default for Parked<N> {
     fn default() -> Self {
         Self {
             masks: [0; N],
+            readers_only: true,
+            reader_queues: 0,
             ordinary: [0; N],
             leaders: [0; N],
             siblings: [0; N],
@@ -34,8 +38,40 @@ impl<const N: usize> Default for Parked<N> {
 
 impl<const N: usize> Parked<N> {
     pub(crate) fn sleep(&mut self, slot: usize, indefinite: bool) {
+        self.readers_only = false;
         self.indefinite |= indefinite;
         self.masks[slot / 64] |= 1 << (slot % 64);
+    }
+
+    pub(crate) fn local_sleep(&mut self, slot: usize, queue: Option<u16>) {
+        if let Some(q) = queue {
+            self.reader_queues |= 1 << (q % 64);
+        } else {
+            self.readers_only = false;
+        }
+        self.masks[slot / 64] |= 1 << (slot % 64);
+    }
+
+    pub(crate) fn only_readers(&self) -> bool {
+        self.readers_only
+    }
+
+    // 被动读端不会因读取消耗而就绪。队列仅保留低六位，碰撞只会使
+    // 写操作提前返回外层，由完整 fd 等待逻辑复查，绝不吞掉唤醒。
+    pub(crate) fn watches(&self, queue: usize) -> bool {
+        self.reader_queues & (1 << (queue % 64)) != 0
+    }
+
+    /// 只确认本批次已经完成、且不可能唤醒任何缓存读端的那一次传输。
+    /// fd 关闭、无法识别的队列、跨代变化一律留给下一次完整唤醒检查。
+    pub(crate) fn transferred(&mut self, (generation, queue): (u64, Option<u16>), write: bool) {
+        if let Some(q) = queue
+            && self.readers_only
+            && generation == self.generation.wrapping_add(1)
+            && (!write || !self.watches(usize::from(q)))
+        {
+            self.generation = generation;
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -90,6 +126,8 @@ impl<const N: usize> Parked<N> {
 
     fn unpark(&mut self) {
         self.indefinite = false;
+        self.readers_only = true;
+        self.reader_queues = 0;
         self.masks.fill(0);
     }
 
@@ -107,11 +145,21 @@ impl<const N: usize> Parked<N> {
             // Only a private anonymous reader on a *different* pinned
             // queue can stay parked across this single transition.
             self.indefinite = false;
+            if self.readers_only && !self.watches(usize::from(queue)) {
+                self.generation = generation;
+                return;
+            }
+            self.readers_only = true;
+            self.reader_queues = 0;
             for (i, word) in self.masks.iter_mut().enumerate() {
                 let mut pending = *word;
                 while pending != 0 {
                     let bit = pending.trailing_zeros() as usize;
-                    if readers[i * 64 + bit].is_none_or(|q| q == queue) {
+                    if let Some(q) = readers[i * 64 + bit]
+                        && q != queue
+                    {
+                        self.reader_queues |= 1 << (q % 64);
+                    } else {
                         *word &= !(1 << bit);
                     }
                     pending &= pending - 1;
@@ -284,6 +332,51 @@ impl<const N: usize> Iterator for Scan<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_drain_then_write_wakes_all_aliases_but_not_collisions() {
+        let mut parked = Parked::<2>::default();
+        let mut readers = [None; 68];
+        for (slot, q) in [(0, 5), (63, 69), (64, 5), (67, 8)] {
+            readers[slot] = Some(q);
+            parked.local_sleep(slot, Some(q));
+        }
+        assert!(parked.only_readers() && parked.watches(5) && parked.watches(133));
+        assert!(!parked.watches(4));
+        parked.transferred((1, Some(8)), false);
+        parked.transferred((2, Some(4)), true);
+        parked.transferred((3, Some(5)), true); // Actual writer must go through observe.
+        assert_eq!(parked.generation, 2);
+        parked.observe((3, Some(5)), &readers);
+        assert_eq!(parked.masks, [1 << 63, 1 << 3]);
+        assert!(parked.watches(69));
+        parked.observe((4, Some(69)), &readers);
+        assert_eq!(parked.masks, [0, 1 << 3]);
+        assert!(!parked.watches(69));
+    }
+
+    #[test]
+    fn shared_observer_close_and_skipped_generation_force_recheck() {
+        let mut parked = Parked::<1>::default();
+        parked.local_sleep(1, None);
+        assert!(!parked.only_readers());
+        parked.transferred((1, Some(1)), false);
+        assert_eq!(parked.generation, 0);
+        parked.observe((1, Some(1)), &[None, None]);
+        assert_eq!(parked.masks, [0]);
+        for change in [(2, None), (4, Some(9))] {
+            parked.local_sleep(0, Some(7));
+            parked.transferred(change, false);
+            assert_ne!(parked.generation, change.0);
+            parked.observe(change, &[Some(7)]);
+            assert!(!parked.watches(7));
+            assert_eq!(parked.masks, [0]);
+        }
+        parked.sleep(0, true);
+        assert!(!parked.only_readers());
+        parked.clear();
+        assert!(parked.only_readers() && !parked.indefinite());
+    }
 
     #[test]
     fn a_single_transfer_keeps_only_pinned_unrelated_readers_asleep() {
