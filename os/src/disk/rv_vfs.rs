@@ -394,12 +394,17 @@ pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
 
 // The full task stack owns the wakeup and any scheduling point. Resolve
 // every user fragment only once the queue can complete the entire request.
+enum PipeRetry {
+    Reader(super::vfs::LocalFdWait),
+    Writer(super::vfs::PipeWriter),
+}
+
 fn page_pipe_io(
     fd: usize,
     ptr: usize,
     len: usize,
     write: bool,
-    retry: Option<super::vfs::LocalFdWait>,
+    retry: Option<PipeRetry>,
 ) -> Option<usize> {
     let (before, after, count, turn) = {
         let mut files = FILES.exclusive_access();
@@ -408,8 +413,11 @@ fn page_pipe_io(
             files.select_task(task.tgid(), task.getpid()).ok()?;
         }
         let before = files.pipe_generation();
-        if retry.is_some_and(|wait| !wait.same_pipe_reader(&files, fd)) {
-            return None;
+        match retry {
+            Some(PipeRetry::Reader(wait)) if !write && wait.same_pipe_reader(&files, fd) => {}
+            Some(PipeRetry::Writer(saved)) if write && files.pipe_writer(fd) == Some(saved) => {}
+            Some(_) => return None,
+            None => {}
         }
         let count = files.page_pipe_io(fd, len, write, || {
             let token = task.inner_exclusive_access().get_user_token();
@@ -820,6 +828,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
     loop {
+        let mut writer = None;
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
                 if let Some(wait) = unix_wait {
@@ -856,6 +865,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     wait_rem_ns,
                     if result.is_none() {
                         unix_wait = files.unix_wait(id, &args);
+                        if id == 64 && args[2].is_multiple_of(crate::config::PAGE_SIZE) {
+                            writer = files.pipe_writer(args[0]);
+                        }
                         files.local_io_wait(id, args[0])
                     } else {
                         None
@@ -905,18 +917,21 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
         park_file_waiter(after, wake_at, interest);
-        // Only retry a read which has not transferred any bytes.
-        // Re-select the caller, revalidate the endpoint and resolve the entire
-        // user destination again. Partial data, EOF, signals, changed mappings
-        // or a replaced fd still go through the regular retry above.
-        if id == 63
+        // 只在零进度后尝试一次，全程沿用原来的等待队列和唤醒条件。
+        // 重新选择任务、核对端点并解析当前用户页。空间不足、短传输、
+        // 信号、关闭、映射或标志变化均交给常规路径处理。
+        let retry = match id {
+            63 => interest.map(PipeRetry::Reader),
+            64 => writer.map(PipeRetry::Writer),
+            _ => None,
+        };
+        if let Some(retry) = retry
             && args[2] >= crate::config::PAGE_SIZE
             && args[2].is_multiple_of(crate::config::PAGE_SIZE)
-            && interest.is_some()
             && unix_wait.is_none()
             && wake_at.is_none()
             && !signals::current_has_deliverable()
-            && let Some(count) = page_pipe_io(args[0], args[1], args[2], false, interest)
+            && let Some(count) = page_pipe_io(args[0], args[1], args[2], id == 64, Some(retry))
         {
             return Ok(count as isize);
         }
