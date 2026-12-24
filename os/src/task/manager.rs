@@ -57,6 +57,8 @@ impl SleepDeadline {
     /// A clock step can move an existing wait in either direction.
     #[cfg(feature = "disk-suite")]
     pub(super) fn refresh(&mut self, now: usize) {
+        // 保留原始墙钟目标，以本次计数器读数为起点重新换算剩余时间。
+        // 直接给旧截止值累加偏移会让重复校时产生累积误差。
         if let Some(target) = self.wall_ns {
             let left = target.remaining(timer::realtime_ns(), crate::linux_realtime::tai);
             let ns = crate::linux_realtime::counter_delay(left);

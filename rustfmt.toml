@@ -1,0 +1,6 @@
+# Root (LA64), os (RV64) and user all declare the Rust 2024 edition.
+# Run `make fmt` to check all three manifests without rewriting sources.
+edition = "2024"
+max_width = 100
+tab_spaces = 4
+hard_tabs = false

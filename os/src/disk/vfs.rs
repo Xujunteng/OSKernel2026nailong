@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
+//!
+//! 路径解析确定本次查找的挂载点与节点。已打开的文件仍通过描述符表访问，
+//! 删除目录项不能使持有中的文件或映射失效。排查回收顺序时，先核对描述符
+//! 和映射保留的引用，再检查挂载回收与 RAM 页释放。
+//! 快速路径的 `None` 表示交还普通路径。已经完成的短读、短写需直接返回，
+//! 否则重试会重复推进偏移。
 #[path = "vfs/blocks.rs"]
 mod blocks;
 #[path = "vfs/cgroup.rs"]
@@ -6039,6 +6045,9 @@ impl FileState {
         Some((cache.fd, core::ptr::addr_of_mut!(file.offset)))
     }
 
+    /// # Safety
+    /// Keep `dst` writable for `len` bytes and disjoint from the RAM file pool
+    /// through the entire read, including the timestamp callback.
     #[cfg(test)]
     pub(crate) unsafe fn try_ram_read_raw(
         &mut self,
@@ -6053,6 +6062,9 @@ impl FileState {
         unsafe { self.fast_ram_read_raw(&mut cache, fd, dst, len, offset, timestamp) }
     }
 
+    /// # Safety
+    /// Keep `src` readable and initialized for `len` bytes, disjoint from every
+    /// RAM page the write may change. Do not invalidate it in the callback.
     #[cfg(test)]
     pub(crate) unsafe fn try_ram_write_raw(
         &mut self,
@@ -6068,6 +6080,10 @@ impl FileState {
         unsafe { self.fast_ram_write_raw(&mut cache, fd, src, len, offset, fsize_limit, timestamp) }
     }
 
+    /// # Safety
+    /// Pin each nonempty slice through the operation. File writes consume initialized
+    /// source bytes, file reads need writable destinations. User buffers must not
+    /// alias the RAM file pool or the slice descriptors.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn try_ram_vector_raw(

@@ -270,7 +270,10 @@ impl<'a> AddressSpace<'a> {
     }
 
     /// Map one PLV3 page with independent read, write and execute permissions.
-    /// The backing must satisfy the same lifetime and alignment rules as map_user.
+    ///
+    /// # Safety
+    /// Keep the complete, page-aligned backing pinned until the last mapping is removed.
+    /// If any alias permits user writes, no conflicting Rust reference may span user execution.
     pub unsafe fn map_user_access(
         &mut self,
         va: usize,

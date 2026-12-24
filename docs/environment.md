@@ -26,7 +26,9 @@ Ubuntu 24.04 可安装 `gcc-13-loongarch64-linux-gnu` 并设置 `export LA_JITTE
 
 ## 根构建接口
 
-make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
+默认 `make all` 生成两份正式比赛内核。`make build` 和 `make build-la` 单独使用时是开发入口。`make check` 和 `make validate` 会替换根目录同名 ELF，准备提交时请在干净检出中按[正式构建步骤](../README.md)重新生成并记录摘要。
+
+os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
 
 正常配置为`FEATURES= CH5_INIT_APP=forkexec`。完整教学套件用`make smoke-ch5-tests`，交互shell用`make run CH5_INIT_APP=initproc`；交互不自动关机，不能拿它跑默认15秒冒烟。验证/演示显式固定入口和SMOKE_PROFILE；Make默认选择使用版本化赋值，环境export不会静默改默认，命令行CH5_INIT_APP仍可选交互。validate固定默认入口，故障结束后重建并实际核对两边正常启动/哈希，才写restored=true；断电/SIGKILL不能保证finally执行。
 

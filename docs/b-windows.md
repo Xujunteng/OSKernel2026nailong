@@ -1,6 +1,6 @@
 # B 在 Windows 上开发和复跑
 
-2026-11-17 已在本机完成：WSL2、Ubuntu 24.04.5、普通用户 osdev、Rust 1.99.1、QEMU 8.2.2、OpenSBI 1.7、GDB 15.1。Mac 暂不配置。
+2026-11-17 已在本机完成：WSL2、Ubuntu 24.04.5、普通用户、Rust 1.99.1、QEMU 8.2.2、OpenSBI 1.7、GDB 15.1。Mac 暂不配置。
 
 ## 每次从哪里开始
 
@@ -28,7 +28,7 @@ make smoke-firstcase SD_IMAGE="$HOME/images/pre-20250615/sdcard-rv.img"
 
 最后会看到用户程序输出 Hello operating system contest.、user exited code=0，以及主机验收PASS。镜像已下载并校验，首次无需再次下载。详情见docs/b-first-case.md。测试结束可运行默认恢复命令。
 
-项目位于 Linux 文件系统 `/home/osdev/projects/OSKernel2026nailong`，便于编译。Windows 资源管理器可以访问 `\\wsl.localhost\Ubuntu-24.04\home\osdev\projects\OSKernel2026nailong`。不要同时编辑历史 Windows 导入副本和这个工作目录。
+项目位于 Linux 文件系统 `$HOME/projects/OSKernel2026nailong`，便于编译。Windows 资源管理器可以访问 `\\wsl.localhost\Ubuntu-24.04\home\<用户名>\projects\OSKernel2026nailong`。不要同时编辑历史 Windows 导入副本和这个工作目录。
 
 ## 你需要读懂的五个概念
 
@@ -58,4 +58,4 @@ make smoke-b
 
 B工作在 `feat/b-week1-user-programs`；A的ch5基线仍要团队review合并。不要直接push main，不自合并PR。GitHub是当前开发仓库；赛事GitLab地址和正式平台成绩是另一项交付，尚未替团队提交。
 
-普通Linux用户没有由助手设置的密码。若你需要自行sudo安装软件，可以在PowerShell运行 `wsl -d Ubuntu-24.04 -u root -- passwd osdev` 并自行输入密码；日常编译不需要sudo。
+日常编译使用 WSL 普通用户，无需管理员权限。

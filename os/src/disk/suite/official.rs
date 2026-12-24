@@ -69,6 +69,8 @@ fn find_shell<R: ext4::ReadAt>(
     Ok(None)
 }
 
+/// 保留脚本所在目录及其可用的 shell。同名组可同时出现在两套运行库下，
+/// 不能按组名去重。已知组按 `ORDER` 排序，未列出的组仍保留在队尾。
 pub(crate) fn discover<R: ext4::ReadAt>(
     fs: &mut ext4::Ext4<'_, R>,
 ) -> Result<Vec<Script>, ext4::Error> {

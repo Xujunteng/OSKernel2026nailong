@@ -86,6 +86,8 @@ impl PageTableEntry {
             return false;
         };
         let mut flags = self.flags() | PTEFlags::V;
+        // 文件允许写入并不意味着当前干净页可以原地改写。先登记叶项和待处理页的
+        // 对应关系，再清除硬件写位并发布映射。登记失败时原叶项仍可用于重试。
         let cow = clean && self.writable();
         if cow {
             let mut pages = FILE_COW.exclusive_access();

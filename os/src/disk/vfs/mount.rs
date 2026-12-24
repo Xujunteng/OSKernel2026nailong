@@ -139,6 +139,8 @@ impl Instance {
         self.covered.mount == 0
     }
 
+    /// 命名空间根将覆盖关系指回自身，向上追溯时应在这里停止。
+    /// 它与尚未接入目录树的挂载不同，后者使用保留编号零。
     pub(super) fn is_ns_root(&self) -> bool {
         self.covered.mount == self.id
     }

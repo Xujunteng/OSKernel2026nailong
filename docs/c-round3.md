@@ -73,9 +73,9 @@ iozone 的 32 个命令另外直接启动。两架构各 8 项 musl 的首错均
 在独立检出执行以下命令。历史盘目录和固定判分器路径按本机调整。
 
 ```sh
-rv=/home/xjt/images/pre-20250615/sdcard-rv.img
-la=/home/xjt/images/pre-20250615/sdcard-la.img
-judge=/home/xjt/OSKernel2026nailong/build/c-round2/judge
+rv=$HOME/images/pre-20250615/sdcard-rv.img
+la=$HOME/images/pre-20250615/sdcard-la.img
+judge=$HOME/OSKernel2026nailong/build/c-round2/judge
 out=$(mktemp -d /tmp/nailong-c-round3-evidence-XXXXXX)
 export CARGO_NET_OFFLINE=true
 export SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin

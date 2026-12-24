@@ -77,6 +77,8 @@ impl Delivery {
         Some(Ok(done))
     }
 
+    /// 队列跨环尾时可能分成两段。第一段复制失败要返回错误，后续段失败
+    /// 则按已交付的前缀返回短读，调用方不能从头重试整次请求。
     pub(super) fn receive(
         &mut self,
         len: usize,

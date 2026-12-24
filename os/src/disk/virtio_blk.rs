@@ -192,6 +192,8 @@ impl BlockDevice {
         self.cache.discard_clean();
     }
 
+    /// 先检查设备状态，再查询缓存。未命中时只有完整读取成功才能发布标签，
+    /// 避免下一次调用把失败请求留下的临时缓冲区当成有效扇区。
     pub(super) fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR_SIZE], Error> {
         if self.failed {
             return Err(Error::Io);

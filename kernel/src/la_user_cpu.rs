@@ -20,6 +20,10 @@ mod suite_process;
 #[cfg(feature = "la-suite")]
 pub(crate) use suite_process::TASKS as SUITE_TASKS;
 
+/// # Safety
+/// Invoke once on the boot hart before any image allocation. Pass the firmware
+/// DTB address unchanged. Its reserved slot and the memory it describes must
+/// satisfy the image pool’s boot-time ownership contract.
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn init_image_pool(dtb: usize) {
     unsafe { image_pool::init(dtb) };
@@ -72,6 +76,10 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
+/// # Safety
+/// Pin both disjoint, aligned pages for the full copy. The source must contain
+/// a full initialized page and the destination must be exclusively writable.
+/// The caller retains responsibility for page ownership and COW bookkeeping.
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
