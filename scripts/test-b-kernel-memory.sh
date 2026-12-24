@@ -48,6 +48,7 @@ for mode in contest default; do
         grep -Fxq "RV kernel copy 25920 bounds and return values passed" "$tmp/serial"
     else
         grep -Fxq "LA kernel fill 13500 bounds and return values passed" "$tmp/serial"
+        grep -Fxq "LA kernel fill 10800 additional alignments passed" "$tmp/serial"
         grep -Fxq "LA kernel copy 86400 bounds and return values passed" "$tmp/serial"
     fi
     if grep -Eiq 'panic|^failed |\[ltp-budget\] expired' "$tmp/serial"; then exit 1; fi

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# 内核 memset(dst, byte, size)，不读目标内存，不使用向量或浮点寄存器。
+# 内核 memset(dst, byte, size)，不读目标内存，只用调用者保存的寄存器。
 # 保留返回值 a0，将剩余长度记在 a2，只有对齐且剩余空间充足时才整字写入。
     .section .text.memset,"ax",@progbits
     .p2align 4
@@ -25,6 +25,21 @@ memset:
     li.d $a4, 0x0101010101010101
     mul.d $a1, $a1, $a4
 .Lfill_aligned:
+    # 只有完整且自然对齐的大块才使用向量。短尾复用原来的标量循环。
+    li.w $a4, 512
+    bltu $a2, $a4, .Lfill_scalar
+    andi $a5, $a3, 15
+    bnez $a5, .Lfill_scalar
+    vreplgr2vr.b $vr0, $a1
+.Lfill_bulk:
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vst $vr0, $a3, 16 * \n
+    .endr
+    addi.d $a3, $a3, 512
+    addi.d $a2, $a2, -512
+    bgeu $a2, $a4, .Lfill_bulk
+    beqz $a2, .Lfill_done
+.Lfill_scalar:
     li.w $a4, 128
     bltu $a2, $a4, .Lfill_words
 .Lfill_block:
@@ -85,6 +100,23 @@ memcpy:
     bnez $a4, .Lcopy_short
     # 入口启用了 LSX。只在两个地址都自然对齐时复制完整块。
     # vr0..vr7 为调用者保存寄存器，用户态现场在进入 Rust 前已保存。
+    li.w $a6, 512
+    bltu $a2, $a6, .Lcopy_long
+.Lcopy_bulk:
+    .irp off,0,128,256,384
+    .irp n,0,1,2,3,4,5,6,7
+    vld $vr\n, $a1, \off + 16 * \n
+    .endr
+    .irp n,0,1,2,3,4,5,6,7
+    vst $vr\n, $a3, \off + 16 * \n
+    .endr
+    .endr
+    addi.d $a1, $a1, 512
+    addi.d $a3, $a3, 512
+    addi.d $a2, $a2, -512
+    bgeu $a2, $a6, .Lcopy_bulk
+    beqz $a2, .Lcopy_done
+    bltu $a2, $a5, .Lcopy_short
 .Lcopy_long:
     .irp n,0,1,2,3,4,5,6,7
     vld $vr\n, $a1, 16 * \n

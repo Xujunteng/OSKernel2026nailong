@@ -87,6 +87,21 @@ void _start(void) {
         }
     }
     CHECK(total == 13500);
+#ifndef __riscv
+    // 原填充覆盖余数 0..7 和两侧保护页。补齐 8..15，包含按字对齐但向量错位的目标。
+    int extra = 0;
+    for (int k = 0; k < 270; ++k) {
+        int n = k < 258 ? k : sizes[k - 258];
+        for (int vi = 0; vi < 5; ++vi) {
+            for (int i = 8; i < ALIGNMENTS; ++i) {
+                one(start + 32 + i, n, values[vi], 32, 32);
+                ++extra;
+            }
+        }
+    }
+    CHECK(extra == 10800);
+    SAY(ARCH " kernel fill 10800 additional alignments passed\n");
+#endif
     copies(start, end);
     CHECK(SYS(215, area, 5 * PAGE, 0, 0, 0, 0) == 0);
     SAY(ARCH " kernel fill 13500 bounds and return values passed\n");

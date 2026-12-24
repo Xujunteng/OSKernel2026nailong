@@ -4389,6 +4389,11 @@ pub(crate) unsafe fn fast_zero_bytes(mut dst: *mut u8, mut len: usize) {
     if len == 0 {
         return;
     }
+    if cfg!(all(target_arch = "loongarch64", target_os = "none")) {
+        // SAFETY: 只清空已核对边界的常规内存，LA 复用同一套填充实现。
+        unsafe { dst.write_bytes(0, len) };
+        return;
+    }
     if len >= 16 {
         let head = (8 - (dst as usize & 7)) & 7;
         for _ in 0..head {
