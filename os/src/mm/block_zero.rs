@@ -17,7 +17,7 @@ pub(crate) fn init(extensions: &[u8], size: &[u8]) {
     }
     if probe() {
         ENABLED.store(true, Ordering::Relaxed);
-        log::info!("[boot] RV Zicboz enabled, block={}", BLOCK);
+        log::info!("[boot] RV Zicboz enabled, block={BLOCK}");
     }
 }
 
