@@ -4,7 +4,9 @@
 //! the sole input to checked user copies. A first store may
 //! privatize a zero leaf. No top-level entries of either input root change.
 use super::context::TrapContext;
+use crate::mm::suite_root::{RootOwners, SHADOW_ROOTS};
 use crate::mm::{self, UserAccess};
+use crate::sync::UPSafeCell;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use riscv::register::satp;
@@ -16,13 +18,11 @@ struct Stack([u8; crate::config::KERNEL_STACK_SIZE]);
 
 // Install a different address space in the inactive root. Never rewrite
 // a live supervisor mapping, even transiently during the 4 KiB copy.
-static mut ROOTS: [Root; 2] = [const { Root([0; 512]) }; 2];
+static mut ROOTS: [Root; SHADOW_ROOTS] = [const { Root([0; 512]) }; SHADOW_ROOTS];
 static mut STACK: Stack = Stack([0; crate::config::KERNEL_STACK_SIZE]);
 static KERNEL: AtomicUsize = AtomicUsize::new(0);
-static OWNER: AtomicUsize = AtomicUsize::new(0);
-// Token of the inactive root. Like OWNER it is meaningful only while KERNEL
-// is installed and no user or supervisor page table has been modified.
-static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+// SAFETY: 仅在启动核屏蔽中断后选择临时根，借用在恢复用户态前结束。
+static OWNERS: UPSafeCell<RootOwners> = unsafe { UPSafeCell::new(RootOwners::EMPTY) };
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
 // A synchronous copyout can itself materialise a deferred or COW leaf.
@@ -43,7 +43,7 @@ pub(crate) fn leave() {
             satp::write(satp::Satp::from_bits(kernel));
             core::arch::asm!("sfence.vma", options(nostack));
         }
-        PREVIOUS.store(0, Relaxed);
+        // 停用整池。下一次 prepare 在查找任何标签前先清空旧归属。
         KERNEL.store(0, Relaxed);
     }
 }
@@ -57,25 +57,18 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
     let active = satp::read().bits();
     let roots = addr_of_mut!(ROOTS).cast::<Root>();
     let current = root(active);
-    let first = current == roots.cast_const();
-    let mut resume = active;
+    // satp 解出的地址按 4 KiB 对齐。池外地址（含低于池起点的地址）
+    // 产生越界槽号，只允许重新组合，不能命中旧标签。
+    let current = (current as usize).wrapping_sub(roots as usize) / core::mem::size_of::<Root>();
     let kernel = KERNEL.load(Relaxed);
-    let owner = OWNER.load(Relaxed);
-    let clean = kernel != 0
-        && kernel == cx.kernel_satp
-        && !CHANGED.load(Relaxed)
-        && (first || current == roots.wrapping_add(1).cast_const());
-    if !clean || owner != user {
-        let shadow = roots.wrapping_add(usize::from(first));
-        // With unchanged page tables the other scratch root may already
-        // describe the returning address space. A VM edit invalidates both
-        // tags and leave() deactivates the pair before any root is freed.
-        // __restore still changes satp and flushes on every root switch.
-        let reuse = clean && user != 0 && PREVIOUS.load(Relaxed) == user;
-        // SAFETY: only the inactive scratch root is written. The kernel
-        // and user roots are distinct live, directly mapped page frames.
-        let installed = reuse
-            || unsafe {
+    let clean = kernel != 0 && kernel == cx.kernel_satp && !CHANGED.load(Relaxed);
+    let slot = OWNERS
+        .exclusive_access()
+        .select(current, clean, user, |index| {
+            let shadow = roots.wrapping_add(index);
+            // SAFETY: 目标是非活动槽。两份源根表均由当前内核或用户空间持有，
+            // 仅在本次同步组合时读取，不持有下级页表引用。
+            unsafe {
                 mm::suite_root::compose(
                     &mut (*shadow).0,
                     &(*root(user)).0,
@@ -84,17 +77,16 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
                     cx.kernel_sp
                         .saturating_sub(crate::config::KERNEL_STACK_SIZE),
                 )
-            };
-        if !installed {
-            leave();
-            return None;
-        }
-        resume = (8usize << 60) | ((shadow as usize) >> 12);
-        PREVIOUS.store(if clean { owner } else { 0 }, Relaxed);
-        OWNER.store(user, Relaxed);
-        CHANGED.store(false, Relaxed);
-        KERNEL.store(cx.kernel_satp, Relaxed);
-    }
+            }
+        });
+    let Some(slot) = slot else {
+        leave();
+        return None;
+    };
+    let resume = (8usize << 60) | ((roots.wrapping_add(slot) as usize) >> 12);
+    // __restore 仍会在换根时写 satp 并刷新地址翻译。
+    CHANGED.store(false, Relaxed);
+    KERNEL.store(cx.kernel_satp, Relaxed);
     cx.inline_sp = addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
     cx.answer = handle as *const () as usize;
     cx.query = 0;

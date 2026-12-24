@@ -48,9 +48,104 @@ pub(crate) fn compose(
     true
 }
 
+/// 单核内核为临时根页表预留 128 KiB。所有进程共享这个固定上限，
+/// 不分配或复制下级页表。容量不足时轮换覆盖，始终避开正在使用的根。
+pub(crate) const SHADOW_ROOTS: usize = 32;
+
+pub(crate) struct RootOwners {
+    users: [usize; SHADOW_ROOTS],
+    next: usize,
+}
+
+impl RootOwners {
+    pub(crate) const EMPTY: Self = Self {
+        users: [0; SHADOW_ROOTS],
+        next: 0,
+    };
+
+    /// 只有内核根未变、当前硬件根属于本池且期间无映射改动时，
+    /// 用户 satp 才能用作标识。重建失败不发布新标签，也不能保留被覆写的旧标签。
+    pub(crate) fn select(
+        &mut self,
+        current: usize,
+        clean: bool,
+        user: usize,
+        compose: impl FnOnce(usize) -> bool,
+    ) -> Option<usize> {
+        if !clean || current >= SHADOW_ROOTS {
+            self.users.fill(0);
+        } else if user != 0 {
+            if self.users[current] == user {
+                return Some(current);
+            }
+            if let Some(index) = self.users.iter().position(|&tag| tag == user) {
+                return Some(index);
+            }
+        }
+
+        let mut slot = self.next;
+        if slot == current {
+            slot = (slot + 1) % SHADOW_ROOTS;
+        }
+        self.next = (slot + 1) % SHADOW_ROOTS;
+        self.users[slot] = 0;
+        if !compose(slot) {
+            return None;
+        }
+        self.users[slot] = user;
+        Some(slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roots_rotate_without_rewriting_the_active_slot() {
+        let mut cache = RootOwners::EMPTY;
+        let mut active = usize::MAX;
+        for user in 1..=SHADOW_ROOTS {
+            active = cache
+                .select(active, true, user, |dst| {
+                    assert_ne!(dst, active);
+                    true
+                })
+                .unwrap();
+        }
+        for user in 1..=SHADOW_ROOTS {
+            active = cache
+                .select(active, true, user, |_| panic!("cache miss"))
+                .unwrap();
+            assert_eq!(active, user - 1);
+        }
+        // 即将轮换的第一个槽刚好变为活动根，必须跳过它。
+        let first = cache.select(active, true, 1, |_| false).unwrap();
+        let slot = cache.select(first, true, 100, |dst| dst != first).unwrap();
+        assert_eq!(slot, 1);
+        assert_eq!(cache.select(slot, true, 1, |_| false), Some(first));
+        assert_eq!(cache.select(first, true, 2, |_| false), None);
+        assert_eq!(cache.select(first, true, 3, |_| false), None);
+    }
+
+    #[test]
+    fn stale_or_failed_roots_cannot_be_reused() {
+        let mut cache = RootOwners::EMPTY;
+        let first = cache.select(usize::MAX, false, 1, |_| true).unwrap();
+        let second = cache.select(first, true, 2, |_| true).unwrap();
+        assert_eq!(cache.select(second, true, 2, |_| false), Some(second));
+        assert_eq!(cache.select(second, false, 2, |_| false), None);
+        assert_eq!(cache.select(second, true, 1, |_| false), None);
+        let active = cache
+            .select(second, true, 1, |slot| slot != second)
+            .unwrap();
+        assert_eq!(cache.select(usize::MAX, true, 1, |_| false), None);
+        assert_eq!(cache.select(active, true, 0, |_| false), None);
+        for _ in 0..SHADOW_ROOTS * 2 {
+            let slot = cache.select(active, false, 4, |_| true).unwrap();
+            assert_ne!(slot, active);
+        }
+    }
 
     #[test]
     fn stack_slots_stop_before_device_window_even_on_large_machines() {
