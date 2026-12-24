@@ -243,6 +243,8 @@ C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），
 
 2026-12-22 复核 #134 时查阅 [IOzone 手册第 9 页](https://www.iozone.org/docs/IOzone_msword_98.pdf#page=9)、[LTP 20240524 的 mmap3](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/mem/mtest06/mmap3.c#L70-L185) 和 [LTP 测试框架](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c#L1569-L1590)，用于核对多进程停止计量、映射失败清理与定时退出条件。调度、共享映射与回归均在本仓库独立实现，未引入外部代码或依赖。
 
+2026-12-24，B 使用 Codex 辅助，根据本队双架构驻留系统调用的本地指令统计，优化同一不可抢占窗口内的 RAM 普通文件删除。仅复用打开文件、进程映像、FIFO 和回环块设备均未持有 RAM 对象的检查结果。每次重新核对目录项、权限、挂载、监听、链接数、映射和页引用。沿用本队合成盘的系统调用封装，新增独立的打开后删除、同名重建、跨进程持有、硬链接和映射回归。未引入外部实现、依赖或测例内容。
+
 ## 双架构 futex_waitv
 
 2026-12-22 查阅 [Linux futex2 用户 ABI](https://docs.kernel.org/userspace-api/futex2.html) 核对 24 字节等待项、最多 128 项、FUTEX_32、私有标志、绝对时限和索引返回。两架构沿用本队的 futex 键、时钟与阻塞队列独立实现，未引入外部代码或依赖。单核下先复制描述符并校验所有被等待的字，再一次性进入等待态。唤醒、超时或信号中断后整组退出等待，重排队保留原下标。
