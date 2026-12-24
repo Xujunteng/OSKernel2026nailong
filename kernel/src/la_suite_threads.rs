@@ -430,13 +430,9 @@ impl Tasks<'_> {
             || signal_requests_core_dump
             || !suite_vm::can_park(vm)
         {
-            self.parked.fill(None);
+            self.parked.clear();
         } else {
-            for saved in &mut self.parked {
-                if *saved == Some(vm) {
-                    *saved = None;
-                }
-            }
+            self.parked.invalidate(vm);
         }
         if whole_group && shared {
             for worker in self.used_slots() {

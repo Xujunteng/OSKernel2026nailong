@@ -159,7 +159,7 @@ impl Asids {
     }
 }
 
-/// Tables remain at stable physical addresses in caller-owned low RAM.
+/// Tables remain at stable physical addresses in caller-owned RAM.
 pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
@@ -193,8 +193,13 @@ impl<'a> AddressSpace<'a> {
         let bytes = core::mem::size_of_val(tables);
         let start = NonNull::new(tables.as_mut_ptr().cast()).ok_or(MapError::Address)?;
         let physical = dma_address(start, bytes).ok_or(MapError::Address)? as usize;
+        Ok(Self::in_ram(tables, physical))
+    }
+
+    // 页表只能放在 PLV0 恒等映射且由内核独占的内存中。
+    fn in_ram(tables: &'a mut [Table], physical: usize) -> Self {
         tables[0] = Table::EMPTY;
-        Ok(Self {
+        Self {
             tables,
             physical,
             used: 1,
@@ -208,7 +213,17 @@ impl<'a> AddressSpace<'a> {
             translation: core::cell::Cell::default(),
             #[cfg(feature = "la-nx-guard")]
             immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
-        })
+        }
+    }
+
+    /// # Safety
+    /// 调用方必须独占这块经设备树确认的高端物理内存，直至该页表不再使用。
+    #[cfg(feature = "la-suite")]
+    pub(crate) unsafe fn high_root(tables: &'a mut [Table]) -> Self {
+        let physical = tables.as_ptr().addr();
+        let user_end = USER_RAM_END.load(Relaxed);
+        assert!(!tables.is_empty() && user_end != 0 && physical >= user_end);
+        Self::in_ram(tables, physical)
     }
 
     #[cfg(feature = "la-suite")]

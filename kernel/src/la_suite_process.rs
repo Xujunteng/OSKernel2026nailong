@@ -754,6 +754,8 @@ static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
 #[path = "la_suite_parked.rs"]
 mod parked;
+#[path = "la_root_cache.rs"]
+mod root_cache;
 #[path = "la_suite_turns.rs"]
 mod turns;
 use turns::{DispatchQueue, Turns};
@@ -769,10 +771,11 @@ struct Dispatch {
 // A small bounded set of reusable page tables. Only the selected root
 // participates in translations. The remaining metadata stays in the VM
 // and file owners. Never make a parked root responsible for frame lifetime.
-const STANDBY: usize = 7;
+const LOW_STANDBY: usize = 7;
+const STANDBY: usize = LOW_STANDBY + image_pool::EXTRA_ROOTS;
 type Spare = Option<AddressSpace<'static>>;
-static mut SPARE_TABLES: [[Table; TABLE_COUNT]; STANDBY] =
-    [const { [const { Table::EMPTY }; TABLE_COUNT] }; STANDBY];
+static mut SPARE_TABLES: [[Table; TABLE_COUNT]; LOW_STANDBY] =
+    [const { [const { Table::EMPTY }; TABLE_COUNT] }; LOW_STANDBY];
 
 // A slot names a physical table bank. Keep its translation tag, sparse
 // leaves and dirty bitmap together, moving only indices on a switch.
@@ -825,8 +828,13 @@ fn spare_tables(index: usize) -> AddressSpace<'static> {
     // SAFETY: the sole hart creates one address space per disjoint bank.
     // No previous suite holds a live root here. Never initialize twice
     // while a bank may be selected as the active user page table.
-    let mut root = unsafe { AddressSpace::new(&mut (*addr_of_mut!(SPARE_TABLES))[index]) }
-        .expect("LA standby tables");
+    let mut root = if index < LOW_STANDBY {
+        unsafe { AddressSpace::new(&mut (*addr_of_mut!(SPARE_TABLES))[index]) }
+            .expect("LA standby tables")
+    } else {
+        // SAFETY: 每个物理表组只由 RootBanks 创建一次，当前进程独占。
+        unsafe { image_pool::extra_root(index - LOW_STANDBY) }
+    };
     root.reserve_sparse(
         crate::linux_vm::RESERVATION_START,
         crate::linux_vm::RESERVATION_BYTES,
@@ -859,8 +867,7 @@ struct Tasks<'a> {
     scheduled_at: u64,
     family_divisor: u64,
     reschedule_after_dispatch: bool,
-    parked: [Option<usize>; STANDBY],
-    evict: usize,
+    parked: root_cache::RootCache<LIMIT, STANDBY>,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -971,8 +978,7 @@ impl<'a> Tasks<'a> {
             scheduled_at: now,
             family_divisor: 1,
             reschedule_after_dispatch: false,
-            parked: [None; STANDBY],
-            evict: 0,
+            parked: root_cache::RootCache::new(LOW_STANDBY + image_pool::extra_roots()),
             kernel_slice: None,
             actions,
         }
@@ -1098,20 +1104,15 @@ impl<'a> Tasks<'a> {
         let vm = self.slots[owner].vm;
         let old = ACTIVE_GROUP.load(Ordering::Relaxed);
         if old != vm {
-            let previous = self.parked.iter().position(|&id| id == Some(vm));
-            let restored = previous.is_some();
-            // Deferred writes (including COW revocation on fork) need a
-            // rebuild on return. Never remember an exiting group's root.
+            // 仍有延迟写保护或已经退出的根不得进入备用表。恢复路径只替换
+            // 根索引，原来的 ASID、叶表和变更记录始终跟随物理页表。
             let keep = self.slots[self.active].state.is_live() && suite_vm::can_park(old);
-            if restored || keep {
-                let bank = previous.unwrap_or_else(|| {
-                    let cursor = self.evict;
-                    self.evict = (cursor + 1) % STANDBY;
-                    cursor
-                });
+            let restored = if let Some((bank, hit)) = self.parked.exchange(old, vm, keep) {
                 roots.exchange(bank);
-                self.parked[bank] = keep.then_some(old);
-            }
+                hit
+            } else {
+                false
+            };
             let space = roots.current();
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
             if restored {
@@ -2220,7 +2221,7 @@ pub(super) fn run(
         // A larger working set pays a page-table rebuild per eviction
         // and already shares turns between competing process families.
         let mut slice = hz / 100 / tasks.family_divisor;
-        if tasks.process_end <= STANDBY + 1
+        if tasks.process_end <= LOW_STANDBY + 1
             && tasks.turns.queue == DispatchQueue::GlobalOrdinary
             && let Some(next) = peer
             && next.queue == DispatchQueue::GlobalOrdinary
@@ -3079,7 +3080,7 @@ pub(super) fn run(
                     let result = suite_vm::syscall(id, args, space, fs);
                     if id == 233 && args[2] as i32 == 9 {
                         // MADV_REMOVE can affect aliases in parked address spaces.
-                        tasks.parked.fill(None);
+                        tasks.parked.clear();
                         suite_vm::invalidate_file(crate::vfs::FileInvalidation::Removed, space);
                     }
                     task.complete_syscall(result);
@@ -3092,11 +3093,7 @@ pub(super) fn run(
                         // protections before parking it during child-first
                         // handoff, so a later wake can restore it safely.
                         let vm = tasks.slots[child].vm;
-                        for entry in &mut tasks.parked {
-                            if *entry == Some(vm) {
-                                *entry = None;
-                            }
-                        }
+                        tasks.parked.invalidate(vm);
                         suite_vm::refresh(space);
                         forked += 1;
                         if tasks.slots[active].scheduling.priority == 0
@@ -3152,7 +3149,7 @@ pub(super) fn run(
                                 let elapsed = constant_clock::ticks().saturating_sub(start);
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
-                            tasks.parked.fill(None);
+                            tasks.parked.clear();
                             tasks.actions[task.group].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
@@ -3276,7 +3273,7 @@ pub(super) fn run(
                         }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             // Truncation may revoke an inactive file leaf.
-                            tasks.parked.fill(None);
+                            tasks.parked.clear();
                             suite_vm::invalidate_file(
                                 crate::vfs::FileInvalidation::Truncate(file, first),
                                 space,

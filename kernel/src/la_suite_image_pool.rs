@@ -9,11 +9,33 @@ use core::ops::Range;
 mod fork_layout;
 use core::ptr::{addr_of_mut, slice_from_raw_parts_mut};
 use fork_layout::Cluster;
+#[path = "la_high_ram.rs"]
+mod high_ram;
+use high_ram::{START, USER_BYTES};
 
 pub(crate) const PROCESSES: usize = 416;
 const LOW_PROCESSES: usize = 8;
-const START: usize = 0x8000_0000;
-const MAX_PAGES: usize = (704 << 20) / PAGE_SIZE;
+const MAX_PAGES: usize = USER_BYTES / PAGE_SIZE;
+const BANK_BASE: usize = START + USER_BYTES;
+pub(super) const EXTRA_ROOTS: usize = high_ram::BANK_LIMIT;
+type Bank = [super::Table; super::TABLE_COUNT];
+const BANK_BYTES: usize = size_of::<Bank>();
+const _: () = assert!(BANK_BYTES > 0 && BANK_BYTES.is_multiple_of(PAGE_SIZE));
+static BANKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn extra_roots() -> usize {
+    BANKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// # Safety
+/// 单核下每个索引同时只允许一个页表描述符，直到该描述符失效且 PLV3 已停止。
+pub(super) unsafe fn extra_root(index: usize) -> super::AddressSpace<'static> {
+    assert!(index < extra_roots());
+    let p = (BANK_BASE + index * BANK_BYTES) as *mut Bank;
+    // SAFETY: init 只登记完整、已初始化且与进程池不相交的物理页表区。
+    unsafe { super::AddressSpace::high_root(&mut *p) }
+}
+
 const MIN_POOL_BYTES: usize = (LOW_PROCESSES - 1) * IMAGE_BYTES;
 
 #[derive(Clone, Copy)]
@@ -630,8 +652,8 @@ pub(super) unsafe fn init(dtb: usize) {
     if u64::from_be_bytes(addr) as usize != START {
         return;
     }
-    let bytes = (u64::from_be_bytes(bytes) as usize).min(MAX_PAGES * PAGE_SIZE);
-    let Some(bytes) = usable_high_ram(&data[..len], bytes) else {
+    let reported = u64::from_be_bytes(bytes) as usize;
+    let Some((bytes, count)) = high_ram::layout(&data[..len], reported, BANK_BYTES) else {
         return;
     };
     // Keep the existing cutoff for enabling extra process slots on small guests.
@@ -639,6 +661,11 @@ pub(super) unsafe fn init(dtb: usize) {
         return;
     }
     let pages = bytes / PAGE_SIZE;
+    if count != 0 {
+        // SAFETY: 只写高端内存中位于进程池上界之外、首个保留区之前的完整页表组。
+        unsafe { (BANK_BASE as *mut u8).write_bytes(0, count * BANK_BYTES) };
+        BANKS.store(count, core::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: init runs once on the boot hart before any user process.
     unsafe {
         let pool = &mut *addr_of_mut!(POOL);
@@ -648,29 +675,4 @@ pub(super) unsafe fn init(dtb: usize) {
     }
     crate::la::mm::set_user_high_ram(START, START + pages * PAGE_SIZE);
     crate::println!("[la-image-pool] pages={}", pages);
-}
-
-/// Use the high-bank prefix before its first firmware reservation.
-fn usable_high_ram(dtb: &[u8], bytes: usize) -> Option<usize> {
-    let read = |offset: usize| {
-        Some(u32::from_be_bytes(dtb.get(offset..offset + 4)?.try_into().ok()?) as usize)
-    };
-    let offset = read(16)?;
-    if offset < 40 || !offset.is_multiple_of(8) {
-        return None;
-    }
-    let limit = read(8)?.min(read(12)?);
-    let (records, _) = dtb.get(offset..limit)?.as_chunks::<16>();
-    let mut end = START.checked_add(bytes)?;
-    for record in records {
-        let address = u64::from_be_bytes(record[..8].try_into().ok()?) as usize;
-        let length = u64::from_be_bytes(record[8..].try_into().ok()?) as usize;
-        if address == 0 && length == 0 {
-            return Some(end - START);
-        }
-        if length != 0 && address < end && address.saturating_add(length) > START {
-            end = address.max(START);
-        }
-    }
-    None
 }
