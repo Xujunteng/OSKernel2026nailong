@@ -238,6 +238,8 @@ impl<'a> AddressSpace<'a> {
         self.translation.set(entry);
     }
 
+    // 根表仍占用第一个表页。清空根目录项后从第二页开始复用下级表，
+    // 同时丢弃稀疏叶表的父项记录，否则新映射会沿用上个空间的父子关系。
     /// Recycle every directory after stopping the previous user context.
     /// Each table is cleared on reuse. Flush before the next PLV3 entry.
     #[cfg(feature = "la-firstcase")]
@@ -285,7 +287,10 @@ impl<'a> AddressSpace<'a> {
     }
 
     /// Map one PLV3 page with independent read, write and execute permissions.
-    /// The backing must satisfy the same lifetime and alignment rules as map_user.
+    ///
+    /// # Safety
+    /// Keep the complete, page-aligned backing pinned until the last mapping is removed.
+    /// If any alias permits user writes, no conflicting Rust reference may span user execution.
     pub unsafe fn map_user_access(
         &mut self,
         va: usize,

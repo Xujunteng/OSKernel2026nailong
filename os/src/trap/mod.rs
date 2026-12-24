@@ -100,12 +100,10 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
     }
     match trap {
         Trap::Exception(Exception::UserEnvCall) => {
-            // jump to next instruction anyway
             let mut cx = current_trap_cx();
             // 先把返回点放在 ecall 之后。若信号处理要求重启调用，下方再回退到这条指令。
             cx.sepc += 4;
             let id = cx.x[17];
-            // get system call return value
             #[cfg(not(feature = "disk-suite"))]
             let result = syscall(id, [cx.x[10], cx.x[11], cx.x[12]]);
             #[cfg(feature = "disk-suite")]
@@ -113,7 +111,7 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                 id,
                 [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
             );
-            // cx is changed during sys_exec, so we have to call it again
+            // exec 可能替换地址空间和陷阱上下文。写回结果前重新取得当前任务的现场。
             cx = current_trap_cx();
             #[cfg(feature = "disk-suite")]
             if result == crate::task::disk_suite::signals::ERESTARTSYS {
@@ -151,6 +149,8 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                     Exception::InstructionPageFault => Some(4), // PROT_EXEC
                     _ => None,
                 };
+                // 只有页故障能从异常类型还原所需读、写或执行权限。修复成功时
+                // 直接返回原指令重试，不能套用 ecall 的返回地址推进规则。
                 if let Some(access) = access {
                     crate::disk::sync_current_memcg();
                     if crate::mm::handle_user_page_fault(
@@ -251,6 +251,8 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
         resident::leave();
         return user;
     }
+    // 这里同时保留原用户页表和可选的驻留映射。后续选择取决于操作是否
+    // 需要数据窗口，准备失败时还要能用原页表恢复执行。
     let shadow = resident::prepare(cx, user);
     let resume = shadow.unwrap_or(user);
     // A resolved store or a prior result is only a hint. Large transfers,
@@ -340,10 +342,19 @@ fn resume_user(_retry_store: bool) -> ! {
     };
     set_user_trap_entry();
     unsafe extern "C" {
+        /// # Safety
+        /// Trap entry requires the hardware trap state and a valid `sscratch`.
+        /// Use this symbol only to compute the trampoline offset from Rust.
         unsafe fn __alltraps();
+        /// # Safety
+        /// Jump via the shared trampoline with the user trap context in `a0` and
+        /// its page table token in `a1`. There is no Rust return address.
         unsafe fn __restore();
     }
     let restore_va = linker_symbol_addr!(__restore) - linker_symbol_addr!(__alltraps) + TRAMPOLINE;
+    // SAFETY: Both labels lie in the same trampoline mapped at the same virtual
+    // address in both roots. The context and token were taken from one task above.
+    // The task borrow has ended before assembly switches roots and restores registers.
     unsafe {
         asm!(
             "fence.i",

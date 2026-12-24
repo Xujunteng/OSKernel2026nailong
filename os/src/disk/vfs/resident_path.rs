@@ -188,6 +188,8 @@ impl FileState {
         Some(0)
     }
 
+    // 绝对路径从进程根开始，相对路径才需要解释目录描述符。即使父目录提示
+    // 命中，末级文件也可能刚被删除或替换，仍须按本次名称重新查找。
     fn resident_parent<'a>(&self, fd: usize, path: &'a str) -> Option<(Located, &'a [u8])> {
         let paths = &self.paths[self.fs_index];
         let (base, rel) = if let Some(rel) = path.strip_prefix('/') {

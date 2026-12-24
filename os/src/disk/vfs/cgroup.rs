@@ -245,6 +245,8 @@ impl State {
             .map(|g| g.hierarchy)
     }
 
+    // 祖先判断包含目录本身。名字相同的组可能属于不同分支，沿父编号上溯
+    // 才能判断一个组是否位于当前命名空间允许观察的子树内。
     fn inside(&self, mut dir: u32, ancestor: u32) -> bool {
         while dir != 0 {
             if dir == ancestor {
@@ -534,6 +536,8 @@ impl FileState {
             .any(|t| live(t.tid) && t.groups[g.hierarchy.slot()] == g.dir)
     }
 
+    // 先在局部副本上解释这一整行控制器变更。若后面的项目无效，
+    // 不能让前面已经解析的开关单独生效。
     fn cgroup_subtree(&mut self, g: Group, text: &str, now: Time) -> Result<()> {
         let mut enabled = g.enabled;
         if text.is_empty() {
@@ -940,6 +944,8 @@ impl FileState {
         };
         let h = dest.hierarchy;
         let slot = h.slot();
+        // 目标任务决定从哪个组迁出，打开控制文件时保存的凭据决定迁移权限。
+        // 描述符可以传递，因此不能直接以本次 write 调用者代替打开者。
         let source = target.groups[slot];
         let caller = &opener.credentials;
         if h.unified() {

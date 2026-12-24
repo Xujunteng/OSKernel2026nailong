@@ -37,6 +37,7 @@ pub(crate) fn sigprocmask_with(
         return -22;
     }
     // Load user input first: musl may use the same buffer for set and old.
+    // 新旧掩码可能共用缓冲区。先保存输入，若随后写回旧值失败，任务仍沿用原掩码。
     let change = if set == 0 {
         None
     } else {

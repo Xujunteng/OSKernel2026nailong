@@ -487,6 +487,8 @@ impl Network {
             port: s.local.port,
         }
     }
+    // 没有逐包指定目标时才使用已连接的默认对端。先确定本次报文的目标，
+    // 再选择源地址，不能沿用上一份发往不同目的地的报文所选的路由。
     fn send(&mut self, id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<udp::Sent> {
         let before = self.get(id)?;
         let mut to = to.or(before.peer).ok_or(-89isize)?;

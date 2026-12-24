@@ -321,6 +321,8 @@ impl<T: Transport> Device<T> {
         Err("network transmit timed out")
     }
 
+    // 完成项的长度包含设备头。先用设备头加最小以太网帧头检查下界，
+    // 再按接收区容量检查上界，交给协议栈的字节不包含 VirtIO 私有头。
     /// Poll for a frame, consume and replace its receive buffer when ready.
     pub(super) fn receive(&mut self, frame: &mut [u8]) -> Result<Option<usize>, &'static str> {
         // SAFETY: the static RX ring and its backing array remain live.

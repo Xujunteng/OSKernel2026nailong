@@ -139,6 +139,8 @@ impl<const N: usize> Parked<N> {
         if generation == self.generation {
             return;
         }
+        // 只有能指明单一队列的变化，才有依据跳过等待其他队列的读者。
+        // 来源不明的等待也要重查，避免把一次可能的唤醒过滤掉。
         if let Some(queue) = transfer
             && generation == self.generation.wrapping_add(1)
         {
@@ -223,6 +225,8 @@ impl<const N: usize> Parked<N> {
             if n == 0 {
                 return Eligible::One(mask.rotate_right(start as u32), start, 64, 0);
             }
+            // 进程与工作线程之间可能留有空槽。把两段压进一个字时连同游标一起
+            // 平移，迭代器返回槽号时再补回间隔，以保持跨段的轮转顺序。
             if n <= 64 - end && from / 64 == (threads.end - 1) / 64 {
                 let workers = (allowed(from / 64) >> (from % 64)) & below(n);
                 mask |= workers << end;

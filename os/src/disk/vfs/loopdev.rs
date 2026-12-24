@@ -714,6 +714,8 @@ impl FileState {
         }
     }
 
+    // 关闭一个设备描述符未必能触发自动解绑。已挂载的卷仍需通过该设备
+    // 读取后备文件，必须在挂载占用与打开引用都解除后再考虑释放。
     pub(super) fn maybe_autoclear_loop(&mut self, dev: u32) {
         // 挂载和打开的设备都可能持有后端。自动解绑后再尝试回收此前被阻塞的分离挂载。
         if !is_loop(dev) || self.blocks.overlaps_mount(dev) {

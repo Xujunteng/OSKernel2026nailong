@@ -225,6 +225,8 @@ def capture(command, env, log, timeout, case_timeout=None):
           selectors.DefaultSelector() as selector, log.open("wb") as raw):
         selector.register(process.stdout, selectors.EVENT_READ)
         records = []
+        # 串口一次读取可能截断标记行。保留最后一段，下一批字节到达后再解析，
+        # 避免把读取边界当成用例边界。
         pending = b""
         try:
             while selector.get_map():
@@ -266,6 +268,8 @@ def capture(command, env, log, timeout, case_timeout=None):
     return records, returncode, timeout_reason, time.monotonic() - start
 
 
+# 同一段串口记录有两种用途。外层标记决定诊断用例的状态和耗时，
+# 组内原始输出交给判分器。进程正常退出本身不能证明组内每一项都通过。
 def observe(cases, records, out, qemu_timed_out, total):
     active = None
     stream = []
@@ -503,6 +507,8 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
 
 
+# 续跑只选尚未开始的用例。若同组已有用例使用过共享工作区，重启会
+# 丢失它们留下的文件，依赖这些文件的后续用例只能标记为 blocked。
 def remaining_cases(selection):
     remaining = []
     for group, cases in selection:

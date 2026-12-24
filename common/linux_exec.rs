@@ -182,6 +182,8 @@ impl shebang::ScriptHeaders {
         Ok((image, identity.expect("resolved executable")))
     }
 
+    // 区分调用方指定的起始目录和后续解释器查找。解析可执行文件时的身份
+    // 决定能否复用缓存，不能把主文件的缓存键用于解释器字节。
     /// Cached sibling of `resolve_at`: each lookup may hit an existing offset
     /// in `buffer` without re-reading or evicting other cached binaries.
     pub(crate) fn resolve_at_cached<'a, I>(
@@ -252,6 +254,7 @@ impl ExecInput {
         } else {
             (CWD, [args[0], args[1], args[2]])
         };
+        // 路径、参数和环境都指向旧地址空间。先按字节保存字符串，后续换页表时只使用内核副本。
         let mut strings = 0;
         self.argc = 0;
         self.envc = 0;
@@ -277,6 +280,7 @@ impl ExecInput {
                 if addr == 0 {
                     break;
                 }
+                // 两组向量共用条数上限。越界时报告 E2BIG，截断会让新程序收到一组不完整的参数。
                 if strings == MAX_STRINGS {
                     return Err(E2BIG);
                 }

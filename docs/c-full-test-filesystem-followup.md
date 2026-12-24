@@ -61,8 +61,8 @@ RV musl 独立探测确认真实 BusyBox 的 `grep hello busybox_cmd.txt` 读取
 在 C 工作树复现默认构建、隐藏文件过滤后的公开构建入口、双架构启动和原盘对照。干净代码提交 `67ab1e5` 已通过 `make -j2 all`、`make check`（91 项 Python 和 18 项 EXT4/VFS 宿主 Rust）、`make validate`（14 项启动与异常矩阵）、`make smoke-week2`、双架构合成探针及扩展配置 Clippy。用于验收的 `make check` 包括模拟希冀过滤隐藏文件和空 Cargo 缓存后的裸 `make all`，核对根目录两份正确架构 ELF。
 
 ```sh
-rv=/home/xjt/images/pre-20250615/sdcard-rv.img
-la=/home/xjt/images/pre-20250615/sdcard-la.img
+rv=$HOME/images/pre-20250615/sdcard-rv.img
+la=$HOME/images/pre-20250615/sdcard-la.img
 judge=/tmp/nailong-c-judge-pin
 
 make -j2 all

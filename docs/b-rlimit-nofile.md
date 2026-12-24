@@ -23,7 +23,7 @@ C 需在 `openat`、`dup`、`fcntl(F_DUPFD*)`、`pipe2`、socket、accept 等实
 独立用户态探针在合成只读 EXT4 镜像运行，覆盖 ABI、错误边界、fork 双向独立、跨 PID/TID 读写、线程双向共享、exec 保留及 STACK 回归。它不是比赛测例，不计入比赛通过数。
 
 ```sh
-export PATH=/home/osdev/.cargo/bin:$PATH
+export PATH=$HOME/.cargo/bin:$PATH
 export CARGO_NET_OFFLINE=true
 export SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin
 python3 scripts/test-b-rlimit.py --output /path/to/new-evidence/probe

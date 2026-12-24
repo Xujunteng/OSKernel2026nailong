@@ -248,6 +248,8 @@ impl TargetBudget {
         }
     }
 
+    // 派生工作进程与根任务共用作业边界。检查根任务的状态和原截止时间，
+    // 避免子进程每次创建都为已经到期或正在收尾的作业续期。
     fn limit_forks(&mut self, leader: usize, now: u64, signal_worker: bool) {
         let root = &self.members[leader];
         if !root.root || root.signalled || now >= root.deadline {

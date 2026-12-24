@@ -390,6 +390,8 @@ impl FileState {
         Ok(0)
     }
 
+    // 租约冲突从首次发出解除请求时开始受时间约束。等待者恢复后要重新核对
+    // 租约状态，因为持有者可能已经降级、关闭或主动归还了文件。
     pub(super) fn break_lease<U: User>(
         &mut self,
         inode: u32,

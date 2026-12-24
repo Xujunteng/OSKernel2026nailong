@@ -278,6 +278,8 @@ pub(crate) fn tai(wall: u64) -> u64 {
     wall.saturating_add((CLOCK.tai.load(Relaxed) * NS) as u64)
 }
 
+// 调时请求使用同一块用户缓冲传入模式并接收结果。先检查时钟类型与
+// 完整结构范围，再读取输入，避免把输出阶段的字段当成本次设置参数。
 pub(crate) fn discipline(
     clock: i32,
     addr: usize,

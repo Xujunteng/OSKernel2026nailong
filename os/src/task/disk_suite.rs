@@ -69,6 +69,8 @@ pub(crate) fn proc_maps(pid: u32) -> Result<disk::ProcMaps, isize> {
     inner.memory_set.proc_maps()
 }
 
+/// 参数指针属于替换前的地址空间。先从当前用户页取出路径和参数，
+/// 再为新映像构造初始栈。非首领线程还需要处理线程组身份迁移，入口单独拒绝。
 pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
     let task = current_task().expect("exec from a suite task");
     // Changing a non-leader TID into the former leader PID requires de-threading.
@@ -117,6 +119,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
                 |name, key| read_interpreter(name, scratch, &mut interpreter, key),
             )
         })?;
+        // 到这里新映像与栈已就绪。先完成可能失败的文件表准备，再停止同组线程并替换旧映像。
         let files = disk::prepare_exec_files()?;
         {
             let mut run = RUN.exclusive_access();
@@ -445,6 +448,8 @@ fn run_case(case: &Case) -> Outcome {
 }
 
 impl Run {
+    // 延迟回收标记表示需要重新检查子任务状态。先取走本轮标记，
+    // 避免把本轮检查期间新产生的回收请求也清掉。
     fn reap_detached(&mut self) {
         // Reap finished orphans on the idle stack; nobody can wait for them.
         // Only exit and successful exec can detach dead tasks. Avoid walking

@@ -28,6 +28,8 @@ pub(crate) fn adjust(raw: u64) -> u64 {
     timex::adjust(raw)
 }
 
+/// 只有时钟类型、权限和用户时间值都通过检查后才提交偏移。
+/// 已经登记的绝对墙钟等待需按新偏移重算，单调计数器本身继续向前。
 pub(crate) fn set(
     clock: i32,
     address: usize,

@@ -66,6 +66,7 @@ impl Delivery {
             done += dst.len();
         }
         let wake = q.is_empty();
+        // 一次写入可能跨过环形缓冲区末端。两段都复制成功后才推进队尾，避免对端读到失败写入的前半段。
         q.enqueue_unallocated(done);
         if wake {
             LOCAL_PROGRESS.fetch_add(1, Ordering::Relaxed);
@@ -76,6 +77,8 @@ impl Delivery {
         Some(Ok(done))
     }
 
+    /// 队列跨环尾时可能分成两段。第一段复制失败要返回错误，后续段失败
+    /// 则按已交付的前缀返回短读，调用方不能从头重试整次请求。
     pub(super) fn receive(
         &mut self,
         len: usize,
@@ -98,6 +101,7 @@ impl Delivery {
             }
             done += src.len();
         }
+        // 窥读只复制数据。普通读取才按实际复制量推进队首，剩余字节留给下一次调用。
         if !peek {
             let blocked = q.is_full();
             q.dequeue_allocated(done);
@@ -225,6 +229,7 @@ impl Network {
         len: usize,
         copy: &mut impl FnMut(usize, &mut [u8]) -> Result<()>,
     ) -> Option<Result<usize>> {
+        // 按连接身份重新查找对端。关闭后文件描述符和表下标都可能被另一条连接复用。
         let j = self.local_peer(i)?;
         let Phase::Stream(rx) = self.tcp.entries[j].phase else {
             return None;

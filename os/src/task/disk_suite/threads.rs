@@ -17,6 +17,7 @@ fn clear_tid(task: &TaskControlBlock) {
     let address = core::mem::take(&mut inner.clear_child_tid);
     if address != 0 {
         let token = inner.get_user_token();
+        // 先清零再唤醒，等待方醒来后会重读线程编号。清零失败时不能向等待方报告退出。
         if copy_to_user(token, address as *mut u8, &[0; 4]).is_some() {
             let key = inner.memory_set.futex_key(address, false);
             drop(inner);

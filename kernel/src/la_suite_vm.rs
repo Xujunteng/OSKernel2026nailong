@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Anonymous and file-backed pages for the single-hart LoongArch disk suite.
-//! Only the selected process has hardware leaves. All processes retain their
-//! own page lists while stopped. Shared mappings retain reference-counted
-//! frames across fork; private frames split on the first write.
+//! 各任务保留自己的软件页记录。当前任务使用活动根表，满足 can_park 的根表
+//! 还可由调度器暂存。文件截断等操作需同步撤销失效的备用根表，
+//! 避免切换回来时重新使用过期叶项。私有页在需要分离时经写故障处理。
 use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
@@ -455,6 +455,8 @@ impl FramePool {
             .users += 1;
     }
 
+    // 释放驻留引用后仍返回映射槽。丢弃一页内容可以让它回到按需装入状态，
+    // 下次缺页仍要靠原映射确定文件身份与偏移。
     fn release_resident(&mut self, slot: u16) -> u16 {
         let entry = &mut self.resident_files[usize::from(slot)];
         let page = entry.as_mut().expect("resident file page");
@@ -708,6 +710,8 @@ impl Pages {
         }
     }
 
+    // 虚拟区间按页连续并不意味着每页都分配过后备存储。清理硬件叶项时
+    // 可以合并相邻范围，软件侧仍要按各页原来的后备类型归还引用。
     fn reset_range(
         &mut self,
         range: Range<usize>,
@@ -847,6 +851,8 @@ impl Pages {
     }
 }
 
+// 映射允许写入不等于硬件叶项立即可写。零页和多方持有的私有页先撤销
+// 写位，首次写入经缺页路径取得独立后备，才能保留其他进程看到的字节。
 fn physical_prot(slot: Backing, prot: u8, refs: &FramePool) -> u8 {
     match slot {
         Backing::Zero => prot & !2,
@@ -1222,6 +1228,8 @@ pub(super) fn refresh(space: &mut AddressSpace<'_>) {
     });
 }
 
+// 这里的 false 只表示驻留窗口无法就地处理。保留故障指令和故障地址，
+// 由完整缺页入口区分延迟装入、写时复制与真正的权限错误。
 /// Try one private first access with the active user root still installed.
 /// Do not enter file or COW code, allocate sparse directories (which may
 /// evict other translations), or change executable mappings. A miss leaves
@@ -1256,6 +1264,8 @@ pub(super) fn first_access(space: &mut AddressSpace<'_>, address: usize, write: 
     })
 }
 
+// 先把异常代码转换成读、写或执行请求。只有相应访问已经可以重试时
+// 才报告成功，由外层恢复同一条指令，不执行系统调用的 PC 推进步骤。
 /// Retry a permitted missing-page or write-protection fault. Illegal reads,
 /// writes and instruction fetches continue to the existing signal path.
 pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_>) -> bool {
@@ -1535,6 +1545,8 @@ pub(super) fn fork_tid_pages(
     })
 }
 
+// 子进程需要独立的映射元数据。即使暂时共享物理页，后续解除映射或
+// 修改保护位也只应影响发起操作的那一方。父侧旧写权限同样需要重新核对。
 pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     with_vm(|vm| {
         let parent = vm.active;
@@ -1657,6 +1669,8 @@ pub(super) fn discard_fork(child: usize, files: &mut FileState) {
     with_vm(|vm| vm.discard(child, files));
 }
 
+// 备用根表只能保存与软件映射一致的当前视图。有待处理的刷新时若直接
+// 停放根表，恢复后可能绕开刚设置的写时复制限制。
 /// Saving stale translations would bypass a delayed fork write protect.
 pub(super) fn can_park(active: usize) -> bool {
     with_vm(|vm| vm.active == active && !vm.needs_refresh)
@@ -1682,6 +1696,8 @@ pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     });
 }
 
+// 按文件身份和文件内偏移匹配，不能只看触发截断的进程虚拟地址。
+// 命中后把驻留页退回待装入状态，保留映射描述供下次缺页重新检查文件长度。
 pub(super) fn invalidate_file(change: crate::vfs::FileInvalidation, space: &mut AddressSpace<'_>) {
     with_vm(|vm| {
         for (task, pages) in vm.pages.iter_mut().enumerate() {
@@ -1699,8 +1715,8 @@ pub(super) fn invalidate_file(change: crate::vfs::FileInvalidation, space: &mut 
                     if task == vm.active {
                         let _ = space.unmap_user(BASE + index * PAGE);
                     }
-                    // Inactive address spaces have metadata only. Dropping
-                    // the last resident reference permits physical reuse.
+                    // 非活动空间在这里更新软件记录。调用方丢弃受影响的备用根表，
+                    // 再次选中该空间时根据新记录安装叶项。
                     vm.refs.release_resident(slot);
                     *backing = Backing::PendingFile(resident.mapping);
                 }
@@ -1758,6 +1774,8 @@ pub(super) fn shared_page(address: usize) -> bool {
     with_vm(|vm| vm.layouts[vm.active].page_shared(address))
 }
 
+// 两个进程可将同一文件区间映射到不同的虚拟地址。跨进程等待要落在
+// 相同的文件身份和字节偏移上，不能把本进程的虚拟页号当成共享键。
 pub(super) fn file_futex_identity(address: usize) -> Option<(FileIdentity, usize)> {
     with_vm(|vm| {
         let index = (address.checked_sub(BASE)?) / PAGE;
