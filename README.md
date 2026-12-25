@@ -8,7 +8,7 @@
 
 我们用 Rust 为 RISC-V 64 和 LoongArch 64 构建两个独立内核。两端各自管理页表、陷入现场和计时器，共用 ELF 校验、文件系统和部分 Linux 接口逻辑。正式配置从比赛盘根目录、`/musl` 和 `/glibc` 发现 `*_testcode.sh`，依次运行各组脚本，记录退出或超时后关机。
 
-**12 月 24 日希冀评测，团队总分 2754.1138。** 本轮对应 [GitHub e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) 和 [赛事 GitLab 96f90188](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/96f90188742b5d6d69cd756f2d43d25dc1f91f03)。[后续主线](CHANGELOG.md)已调整内存与磁盘路径，成绩仅适用于该轮送测源码。
+**12 月 25 日希冀最终有效成绩为 2764.7238 分。** 送测版本为赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f)。此后 GitLab `160d5658` 与 GitHub `643004ae` 仅更新了 README，内核源码与送测版本一致。
 
 ## 版本与验证范围
 
@@ -16,7 +16,8 @@
 | --- | --- | --- |
 | [8057545c](https://github.com/Xujunteng/OSKernel2026nailong/tree/8057545c0fd03976a8bea736114dab5a93b81887) | 历史盘与原录像 | 两端各执行 24 个脚本。独立演示使用不同的 16 MiB 盘，仅覆盖动态 musl 与回环网络。 |
 | [e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) | 12 月 24 日正式评测 | 团队核对的源码与赛事 GitLab `96f90188` 一致。平台启动参数为 `shift=1`。 |
-| [4e480d20](https://github.com/Xujunteng/OSKernel2026nailong/tree/4e480d203e455994ef8112fdb009ee239e063c4c) | 送测后改动 | #149 至 #151 涉及页表、映射与预读。[定向复查](docs/design.md#storage-tests)与整机成绩分开记录。 |
+| [4e480d20](https://github.com/Xujunteng/OSKernel2026nailong/tree/4e480d203e455994ef8112fdb009ee239e063c4c) | 12 月 24 日送测后改动 | #149 至 #151 涉及页表、映射与预读。[定向复查](docs/design.md#storage-tests)与整机成绩分开记录。 |
+| [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) | 12 月 25 日最终评测 | 与赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990) 的文件树一致，包含 #149 至 #151。 |
 
 ## 阅读路线
 
@@ -46,9 +47,10 @@
 | 北京时间 | 基础四组 | LTP 计入值¹ | 六项性能 | 团队总分 |
 | --- | ---: | ---: | ---: | ---: |
 | 2026-12-23 | 1090 | 1000 | 541.1100 | 2631.1100 |
-| 2026-12-24 | 1094 | 1000 | 660.1138 | **2754.1138** |
+| 2026-12-24 | 1094 | 1000 | 660.1138 | 2754.1138 |
+| 2026-12-25 | 1094 | 1000 | 670.7238 | **2764.7238** |
 
-¹ LTP 计入值由总分扣除基础和性能分推得。[团队核对记录](docs/b-user-evidence.md)列出明细原值、串口截断范围和时钟参数。两轮相差 123.0038 分。固定指令时钟 `shift=1` 后，历史盘上两版代码的六项性能分中位数相差约 9.13 分，不能把正式总分变化全部归因于代码。
+¹ LTP 计入值由总分扣除基础和性能分推得。[团队核对记录](docs/b-user-evidence.md)列出明细原值、串口截断范围和时钟参数。12 月 25 日比 24 日增加 10.6100 分，增量来自六项性能。12 月 23 日与 24 日的历史对照中，两轮相差 123.0038 分。固定指令时钟 `shift=1` 后，历史盘上两版代码的六项性能分中位数相差约 9.13 分，不能把正式总分变化全部归因于代码。
 
 ### 本地回归与限制
 
