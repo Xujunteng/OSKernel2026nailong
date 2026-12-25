@@ -4,6 +4,12 @@
 
 **首次整理范围**　从初始提交到 [15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)，核对主线可达的 804 个提交、58 个第一父链节点及当时全部 153 个 PR。96 个 PR 被合并到各自目标分支，53 个关闭未合并，4 个仍开放。是否进入主线以提交历史为准，关闭的提案可能已有替代实现。[#152](https://github.com/Xujunteng/OSKernel2026nailong/pull/152)、[#153](https://github.com/Xujunteng/OSKernel2026nailong/pull/153)、[#154](https://github.com/Xujunteng/OSKernel2026nailong/pull/154)、[#155](https://github.com/Xujunteng/OSKernel2026nailong/pull/155) 未列为当时已交付功能。
 
+## 2026-12-25　希冀最终有效成绩与送测版本
+
+**希冀评测**　团队总分 **2764.7238 分**，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) 和赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)。基础四组 1094 分，六项性能 670.7238 分，按总分反推 LTP 计入约 1000 分。详见[分项记录](docs/b-user-evidence.md)。
+
+**版本核对**　当日后续版本 [643004ae](https://github.com/Xujunteng/OSKernel2026nailong/tree/643004ae54b5d9ae85a66288384863fd3e34a986) 与赛事 GitLab `160d5658` 仅更新 README，内核源码与送测版本一致。
+
 ## 2026-12-24　文档复核
 
 - 根据保存的 32 行线程记录复算四组延迟，给出复算命令。把平台分项、时钟对照和待验证的边界写入总报告。
