@@ -2,6 +2,8 @@
 
 **最后的奶龙队**　2026 年全国大学生计算机系统能力大赛 · [操作系统设计赛中西部与华南区域赛](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK) · OS 内核实现赛道
 
+**[作品演示视频与 PPT（百度网盘）](https://pan.baidu.com/s/1Vyn_TdMKsFhIKjBNPA9Hzg?pwd=6x39)**　提取码：`6x39`
+
 [设计与分析（Word）](docs/OSKernel2026-Design-and-Analysis.docx) · [在线阅读](docs/design.md) · [验证与成绩](docs/design.md#results) · [AI 使用与核验](docs/design.md#ai-tools) · [演示记录](docs/b-user-evidence.md) · [开发记录](CHANGELOG.md) · [技术文档索引](docs/README.md) · [来源与许可](THIRD_PARTY.md)
 
 我们用 Rust 为 RISC-V 64 和 LoongArch 64 构建两个独立内核。两端各自管理页表、陷入现场和计时器，共用 ELF 校验、文件系统和部分 Linux 接口逻辑。正式配置从比赛盘根目录、`/musl` 和 `/glibc` 发现 `*_testcode.sh`，依次运行各组脚本，记录退出或超时后关机。
@@ -159,4 +161,4 @@ RV64 教学配置应能看到 `[boot] ready`、用户输出、父进程回收子
 - A 负责启动、页表、调度和构建。B 负责用户程序、Linux 接口与网络。C 负责磁盘、VFS 与文件系统。各模块的交叉验证见[团队分工](docs/design.md#sources)。
 - [scripts](scripts/) 保存构建与回归入口，[tests](tests/) 保存宿主测试及独立探针，[tools](tools/) 保存环境和来源清单。贡献前请查看[项目约定](docs/project-contract.md)和[协作说明](AGENTS.md)。
 - 仓库许可见 [LICENSE](LICENSE)。上游基线、运行库补丁和参考实现见 [THIRD_PARTY.md](THIRD_PARTY.md)，第三方包及各锁文件收录范围见[依赖索引](docs/dependencies.md)。
-- GitHub 用于协作，赛事平台按实际提交版本核验。演示录像的公开链接待补，现有[演示事件记录](docs/b-user-evidence.md)可用于对照。
+- GitHub 用于协作，赛事平台按实际提交版本核验。演示过程可对照[演示事件记录](docs/b-user-evidence.md)。
