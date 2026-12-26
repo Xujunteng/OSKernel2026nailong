@@ -17,7 +17,7 @@ for arch in "$@"; do
         set -- scripts/qemu-la.sh -device virtio-blk-pci,drive=d0,disable-legacy=on ;;
     *) exit 2 ;;
     esac
-    for mode in FORK_BATCH PERIODIC SPIN RATE ALARMS; do
+    for mode in FORK_BATCH PERIODIC SPIN RATE ALARMS SUSPEND SIGWAIT; do
         echo "$arch $mode"
         src=a_ltp_guard
         if [ "$mode" = RATE ]; then src=a_posix_rate; fi
@@ -27,7 +27,12 @@ for arch in "$@"; do
         echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
         truncate -s 16M "$tmp/$mode.img"
         mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/$mode.img"
-        timeout 15 sh "$@" -drive "file=$tmp/$mode.img,format=raw,if=none,id=d0,readonly=on" >"$tmp/log" 2>&1 || {
+        # 仅对两个信号等待探针传入指令时钟参数，保持原有探针的时钟不变。
+        clock_args=
+        if [ "$mode" = SUSPEND ] || [ "$mode" = SIGWAIT ]; then
+            clock_args='-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm'
+        fi
+        timeout 15 sh "$@" $clock_args -drive "file=$tmp/$mode.img,format=raw,if=none,id=d0,readonly=on" >"$tmp/log" 2>&1 || {
             cat "$tmp/log"
             exit 1
         }
@@ -41,7 +46,7 @@ for arch in "$@"; do
         else
             grep -Fq 'job guard passed' "$tmp/serial"
         fi
-        if [ "$mode" = SPIN ]; then
+        if [ "$mode" = SPIN ] || [ "$mode" = SUSPEND ] || [ "$mode" = SIGWAIT ]; then
             grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"
         elif grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"; then
             exit 1

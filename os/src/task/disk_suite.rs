@@ -358,7 +358,7 @@ fn run_case(case: &Case) -> Outcome {
         }
         if !ran && state.outcome.is_none() {
             #[cfg(feature = "ltp-target-timeout")]
-            itimer::check_unarmed_wait();
+            itimer::enter_idle();
             if let Some(sleep_end) = super::manager::next_deadline() {
                 let case_end = state.deadline;
                 let start = timer::get_time();
