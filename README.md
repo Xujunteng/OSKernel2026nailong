@@ -10,6 +10,17 @@
 
 **12 月 25 日希冀最终有效成绩为 2764.7238 分。** 送测版本为赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f)。此后 GitLab `160d5658` 与 GitHub `643004ae` 仅更新了 README，内核源码与送测版本一致。
 
+**12 月 25 日基础四组得分**
+
+| 测试组 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc | 合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| basic | 102 | 102 | 102 | 102 | 408 |
+| busybox | 54 | 54 | 54 | 54 | 216 |
+| libctest | 217 | — | 217 | — | 434 |
+| lua | 9 | 9 | 9 | 9 | 36 |
+
+四组共 **1094 分**。两种架构的 musl libctest 各得 217 分，表中「—」表示[平台明细](docs/b-user-evidence.md)未列出该项得分。
+
 ## 版本与验证范围
 
 | 版本 | 用途 | 可复核的结论 |
@@ -40,6 +51,18 @@
 | 存储 | 只读 EXT4、RAM 工作区、独立可写 ext2、挂载和文件映射。可写卷测试使用专用介质 | [块访问](os/src/disk/block.rs)、[VFS](os/src/disk/vfs.rs)、[宿主测试](tests/ext4_host.rs) |
 | 网络 | 基于 smoltcp 的 IPv4、TCP 和 UDP，已确认的本机连接可复用队列路径。演示覆盖回环 | [IPv4](os/src/ipv4.rs)、[本机连接](os/src/ipv4/tcp/local.rs) |
 
+### 子进程在 execve 失败后重试
+
+在[双架构 musl 演示](docs/b-user-evidence.md)中，子进程把私有页的值从 7 改成 42。第一次 `execve` 找不到文件，子进程仍能读回 42。第二次成功运行 `/child` 后，父进程收到了退出码 23，自己的页中仍是 7。
+
+![父进程等待 PID 3，子进程第一次执行失败后重试成功，父进程回收同一个子进程](docs/figures/exec.png)
+
+### 同名文件重建后，原映射仍独立有效
+
+`dup` 得到的两个描述符共享读写位置，文件映射则独立持有文件页。[宿主测试](tests/ext4_host.rs)删除文件、关闭描述符，再用同一路径创建新文件。新文件映射到了另一页，旧映射仍能读到先前写入的字节 `Z`。
+
+![两个描述符指向同一个打开文件描述，删除目录项和关闭描述符后，文件映射仍持有引用](docs/figures/vfs-lifetime.png)
+
 ## 验证结果
 
 ### 正式平台
@@ -60,13 +83,13 @@
 
 ### 优化前后对比
 
-下表列出 12 月 25 日送测版本中两项优化的本地定向测试结果。
+以下是两项优化的[本地定向测试](docs/design.md#results)，均已纳入 12 月 25 日送测版本。
 
-| 架构 | 优化内容 | 测量指标 | 优化前 | 优化后 |
-| --- | --- | --- | ---: | ---: |
-| RV64 | [批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150) | musl `lat_mmap` 三轮中位数 | 955 μs | 593 μs |
-| RV64 | [批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150) | glibc `lat_mmap` 三轮中位数 | 961 μs | 590 μs |
-| LA64 | [复用对齐的预读窗口](https://github.com/Xujunteng/OSKernel2026nailong/pull/151) | 指定缺页场景每轮读请求数 | 381 次 | 368 次 |
+**RV64 文件映射耗时降低约 38%**。[批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150)后，musl 和 glibc 的 `lat_mmap` 耗时分别降低 37.9% 和 38.6%。图中为三轮中位数，单位为微秒，越短越好。
+
+![RV64 文件映射耗时对比。musl 从 955 μs 降至 593 μs，glibc 从 961 μs 降至 590 μs。](docs/figures/nailong-mmap.svg)
+
+**LA64 每轮少发 13 次读请求**。在指定缺页场景中，[复用对齐的 64 KiB 预读窗口](https://github.com/Xujunteng/OSKernel2026nailong/pull/151)后，每轮读请求从 381 次降至 368 次。
 
 ### 本地回归与限制
 
