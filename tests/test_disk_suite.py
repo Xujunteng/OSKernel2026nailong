@@ -69,10 +69,19 @@ class DiskSuiteTests(unittest.TestCase):
     def test_busybox_stat_printf_uses_real_values_and_propagates_errors(self):
         setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
         wrapper = setup.split("<<'STAT_APPLET' || exit 1\n", 1)[1].split("\nSTAT_APPLET\n", 1)[0]
-        # On the host, use env to dispatch the same ordinary stat -c commands.
-        wrapper = wrapper.replace("bb=/bin/busybox", "bb=env")
+        # 并发编译会改变文件系统空闲块数。保存这一次 stat 的参数和原始读数，
+        # 避免拿另一次采样的 %f 作比较。文件查询仍直接转给宿主 stat。
+        wrapper = wrapper.replace("bb=/bin/busybox", "bb=./host-stat")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            command = root / "host-stat"
+            command.write_text(r"""#!/bin/sh
+[ "$2" = -f ] || exec "$@"
+printf '%s\n' "$@" >stat.args
+"$@" >stat.out || exit $?
+cat stat.out
+""")
+            command.chmod(0o755)
             (root / "with spaces").write_bytes(b"123")
             (root / "-file").write_bytes(b"abcde")
 
@@ -81,9 +90,11 @@ class DiskSuiteTests(unittest.TestCase):
                                       cwd=root, capture_output=True, timeout=4)
 
             actual = run("-f", ".", "--printf=%b:%f:%s")
-            expected = subprocess.check_output(["stat", "-f", "-c", "%b:%f:%s", "."], cwd=root)
             self.assertEqual(actual.returncode, 0, actual.stderr)
-            self.assertEqual(actual.stdout, expected.rstrip(b"\n"))
+            self.assertEqual((root / "stat.args").read_text().splitlines(),
+                             ["stat", "-f", "-c", "%b:%f:%s_", "--", "."])
+            self.assertRegex(actual.stdout, rb"^\d+:\d+:\d+\Z")
+            self.assertEqual(actual.stdout + b"_\n", (root / "stat.out").read_bytes())
             self.assertEqual(run("--printf", r"%s\n\n", "--", "with spaces", "-file").stdout,
                              b"3\n\n5\n\n")
             self.assertEqual(run("-c", "%s", "with spaces").stdout, b"3\n")
