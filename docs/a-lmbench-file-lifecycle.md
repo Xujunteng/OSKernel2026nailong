@@ -112,7 +112,7 @@ done
 
 ### 三轮交替冷启动
 
-每轮顺序为基线 LA、基线 RV、候选 LA、候选 RV。每次在同一个内核上用主线已有的 [启动器](../os/src/disk/suite/run-lmbench.sh) 顺序执行原盘 musl 和 glibc 的完整 lmbench 脚本。下表为三轮中位数，箭头左侧为基线。创建与删除单位为文件/秒，系统调用单位为微秒/次。
+每轮顺序为基线 LA、基线 RV、候选 LA、候选 RV。每次在同一个内核上用当时的[启动器](https://github.com/Xujunteng/OSKernel2026nailong/blob/7744fd4bfb71aed305f0081cb13ce08a615d6a3f/os/src/disk/suite/run-lmbench.sh) 顺序执行原盘 musl 和 glibc 的完整 lmbench 脚本。下表为三轮中位数，箭头左侧为基线。创建与删除单位为文件/秒，系统调用单位为微秒/次。
 
 | 操作 | RV glibc | RV musl | LA glibc | LA musl |
 | --- | ---: | ---: | ---: | ---: |
