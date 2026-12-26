@@ -29,31 +29,42 @@ class DiskSuiteTests(unittest.TestCase):
             self.assertEqual(result.returncode, 7, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [str(script)])
 
-    def test_basic_fallback_propagates_list_status_only_when_not_executable(self):
+    def test_basic_only_interprets_the_list_for_an_exact_historical_wrapper(self):
         setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
         for libc in ("musl", "glibc"):
             with self.subTest(libc=libc), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 script = root / "basic_testcode.sh"
-                script.write_text("echo outer\nexit 7\n")
+                label = f"basic-{libc}"
+                start = f"#### OS COMP TEST GROUP START {label} ####"
+                end = f"#### OS COMP TEST GROUP END {label} ####"
+                original = (f'./busybox echo "{start}"\ncd ./basic\n./run-all.sh\n'
+                            f'cd ..\n./busybox echo "{end}"\n')
+                busybox = root / "busybox"
+                busybox.write_text('#!/bin/sh\nexec "$@"\n')
+                busybox.chmod(0o755)
                 listing = root / "basic/run-all.sh"
                 listing.parent.mkdir()
-                listing.write_text("echo inner\nexit 42\n")
-                # 将来宾绝对入口映射到临时目录，保留测试脚本和返回值判断。
+                # 将来宾绝对入口映射到临时目录。保留盘内脚本和运行器的返回值判断。
                 local = setup.replace(f"/{libc}/basic_testcode.sh", str(script))
-                label = f"basic-{libc}"
                 args = ["/bin/sh", "-c", local, "/bin/sh", "sh", str(script), label]
-                listing.chmod(0o644)
-                result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode, 42, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [
-                    f"#### OS COMP TEST GROUP START {label} ####", "inner",
-                    f"#### OS COMP TEST GROUP END {label} ####",
-                ])
-                listing.chmod(0o755)
-                result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode, 7, result.stderr)
-                self.assertEqual(result.stdout, "outer\n")
+
+                def check(outer, mode, inner_rc, expected_rc, lines):
+                    script.write_text(outer)
+                    listing.write_text(f"#!/bin/sh\necho inner\nexit {inner_rc}\n")
+                    listing.chmod(mode)
+                    result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, expected_rc, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), lines)
+
+                check(original, 0o644, 42, 42, [start, "inner", end])
+                check(original, 0o644, 0, 0, [start, "inner", end])
+                # 原外层最后一条 echo 成功。清单可执行时应保留该脚本自己的语义。
+                check(original, 0o755, 42, 0, [start, "inner", end])
+                for mode in (0o644, 0o755):
+                    check("echo outer\nexit 7\n", mode, 0, 7, ["outer"])
+                check("echo preflight\nexit 7\n" + original, 0o644, 0, 7, ["preflight"])
+                check(original + "echo cleanup\nexit 9\n", 0o644, 0, 9, [start, end, "cleanup"])
 
     def test_busybox_stat_printf_uses_real_values_and_propagates_errors(self):
         setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()

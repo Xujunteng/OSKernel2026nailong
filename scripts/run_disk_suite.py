@@ -399,6 +399,41 @@ def observe(cases, records, out, qemu_timed_out, total):
     return groups, completed
 
 
+def lmbench_execution(lines, rows, *, complete=True):
+    """区分父进程给出的计时和子进程执行证据，原始串口及判分行不变。"""
+    # 历史脚本依次执行 fork、exec、shell。每个计时行在其命令结束后输出。
+    # 缺行、重复或乱序时无法确定错误归属，只记录原文及其在 raw_output 中的行号。
+    stages = {"exec": "execve", "shell": "/bin/sh -c"}
+    timing = re.compile(rb"Process fork\+(exit|execve|/bin/sh -c):\s+\d+(?:\.\d+)? microseconds")
+    bounds = [(i, match[1].decode()) for i, line in enumerate(lines, 1)
+              if (match := timing.fullmatch(line))]
+    windows = {}
+    if complete and [name for _, name in bounds] == ["exit", *stages.values()]:
+        windows = {key: range(bounds[i][0] + 1, bounds[i + 1][0]) for i, key in enumerate(stages)}
+
+    errors = []
+    for i, line in enumerate(lines, 1):
+        if (re.search(rb"/tmp/hello|lmbench_all|execve|/bin/sh", line, re.I)
+                and re.search(rb"not found|no such file|exec format|permission denied|can't execute|failed",
+                              line, re.I)):
+            stage = next((key for key, window in windows.items() if i in window), None)
+            errors.append({"line": i, "stage": stage, "text": line.decode(errors="replace")})
+
+    # 即使组退出 0、计时为正，仍无证据证明每次 exec 和子进程退出均成功。
+    result = {"errors": errors, "other_score": None}
+    scores = {row["name"]: row["score"] for row in rows or []}
+    for key, suffix in stages.items():
+        count = sum(error["stage"] == key for error in errors)
+        result[key] = {"status": "failed" if count else "unverified", "error_count": count,
+                       "raw_score": scores.pop(f"lmbench Process fork+{suffix}:(microseconds)", None)}
+    # 公开脚本会为缺失项填 0。只有其余 34 项都有读数时才单列可比较的分项和。
+    if (complete and len(rows or []) == 36 and len(scores) == 34
+            and all(result[key]["raw_score"] is not None for key in stages)
+            and all(math.isfinite(value) and value > 0 for value in scores.values())):
+        result["other_score"] = math.fsum(scores.values())
+    return result
+
+
 def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None,
         *, writable_fixture=False, la_entropy=False, rv_musl_lp64d=False,
         la_qemu_args=(), rv_qemu_args=()):
@@ -448,6 +483,9 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
                     case["judge_result"] = score(judge, name, framed)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     case["judge_error"] = str(exc)
+            if group["group"] == "lmbench":
+                case["lmbench_execution"] = lmbench_execution(
+                    lines, case.get("judge_result"), complete=case["script_frame_complete"])
         observed = [case for case in observed if not case.get("script_probe")]
         if probes and not observed:
             group["status"] = "script_attempted"

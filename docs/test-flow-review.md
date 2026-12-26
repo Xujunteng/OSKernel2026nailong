@@ -4,7 +4,7 @@
 
 ## BASIC 的入口差异
 
-详见[入口、权限、退出码和逐项判分](basic-entry-audit.md)。保留原有兼容分支。如果盘内的清单不可执行，启动器可能略过外层脚本并自行输出组标记。该分支仍需技术组确认。四组历史盘输出符合公开判分要求，不能据此推断正式盘的权限或规则认定。
+详见[入口、权限、退出码和逐项判分](basic-entry-audit.md)。仅当两种历史盘入口的内层清单不可执行且外层与原五行包装逐字节一致时，才由启动器代行包装步骤。外层有额外逻辑或无法确认内容时执行原入口。该分支仍需技术组确认。四组历史盘输出符合公开判分要求，不能据此推断正式盘的权限或规则认定。
 
 ## lmbench 由盘内脚本准备依赖
 
@@ -16,6 +16,14 @@
 - 单独运行历史盘的原版 lmbench 脚本时，按架构和 libc 各制作一张只读测试盘，仅含对应目录下的 `busybox`、`lmbench_testcode.sh`、`lmbench_all`、`lat_sig`、`hello` 和 `lib/`。逐字节核对前五个文件。这能检查执行顺序和后续项目是否继续，不覆盖整盘其他组的交互。
 
 四次独立启动均执行到最后一个 96 进程上下文切换项目，原脚本和 QEMU 均返回 0。RV64 两组和 LA64 glibc 报安装目录下程序缺失，LA64 musl 报 `/tmp/hello` 格式错误。对照[公开判分脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)，每组 36 项中剔除 `fork+execve` 和 `fork+/bin/sh -c` 后，其余 34 项均有正数输出。这里只核对执行范围，不用失败路径耗时估分。
+
+### 本地报告如何读取
+
+[本地运行器](../scripts/run_disk_suite.py)保留脚本的 `raw_output`、`first_failure` 和原始 `judge_result`。在 `result.json` 的 lmbench 脚本探针中，`script_probe.lmbench_execution` 另列以下信息。
+
+- `exec` 与 `shell` 分别记录 `status`、`raw_score`、`error_count`。当完整组中按顺序出现三条进程计时时，按计时行划分阶段。该阶段出现明确执行错误记为 `failed`。没有观察到错误时仍记为 `unverified`，不能凭正数计时或组退出 0 认定执行成功。
+- `errors` 保留相对原始输出的行号、文本及所属阶段。记录不完整或时序不明时阶段留空。首次复核的四份单组串口均显示 exec 缺独立证据、shell 明确失败。评审另行跟踪观察到 exec 子进程退出 1，这一点无法从计时行本身推出。
+- `other_score` 仅在组标记完整、判分行完整且其余 34 项均有正分时列出这 34 项的分项和。缺判分或缺项则留空。这是本地复核信息，不改变公开判分、测试计划、串口或盘内程序。依赖准备方式仍需技术组确认。
 
 ## LTP 保留作业原定期限
 
@@ -41,7 +49,7 @@
 ```sh
 make -j2 official-rv official-la
 make fmt
-python3 -m unittest discover -s tests -p 'test_disk_suite.py'
+PYTHONPATH=tests python3 -m unittest test_disk_suite test_lmbench_status test_firstcase
 KERNEL="$PWD/kernel-rv" KERNEL_LA="$PWD/kernel-la" SBI=default sh scripts/test-a-ltp-guards.sh rv la
 ```
 
