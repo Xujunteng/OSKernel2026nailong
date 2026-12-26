@@ -21,8 +21,9 @@
 
 [本地运行器](../scripts/run_disk_suite.py)保留脚本的 `raw_output`、`first_failure` 和原始 `judge_result`。在 `result.json` 的 lmbench 脚本探针中，`script_probe.lmbench_execution` 另列以下信息。
 
-- `exec` 与 `shell` 分别记录 `status`、`raw_score`、`error_count`。当完整组中按顺序出现三条进程计时时，按计时行划分阶段。该阶段出现明确执行错误记为 `failed`。没有观察到错误时仍记为 `unverified`，不能凭正数计时或组退出 0 认定执行成功。
-- `errors` 保留相对原始输出的行号、文本及所属阶段。记录不完整或时序不明时阶段留空。首次复核的四份单组串口均显示 exec 缺独立证据、shell 明确失败。评审另行跟踪观察到 exec 子进程退出 1，这一点无法从计时行本身推出。
+- 判分和诊断读取同一个测试组正文。只有对应 libc 的起止标记各出现一次且顺序正确时，才分析二者之间的输出。组外计时和报错留在原始串口，不参与阶段判断。缺少有效边界时不列组内错误或小计。
+- `exec`、`copy` 和 `shell` 分别记录 `status` 与 `error_count`，只有两个计时项带 `raw_score`。复制和 Shell 执行都在后两条计时之间。带有 `cp:` 前缀、指向 `hello` 的复制错误单独归入 `copy`，不会因此判定 Shell 失败。没有观察到错误时仍记为 `unverified`，不能凭正数计时或组退出 0 认定执行成功。
+- `errors` 的行号从 `raw_output` 首行算起，包含组前输出。组内计时缺行、重复或乱序时保留错误原文，阶段留空。首次复核的四份单组串口均显示 exec 缺独立证据、shell 明确失败。[评审的独立跟踪](https://github.com/Xujunteng/OSKernel2026nailong/pull/165#pullrequestreview-6515721766)观察到四组 exec 子进程均退出 1，LA64 musl 的 shell 退出 2，其他三组 shell 退出 127。八项计时均不作为成功执行的证据。
 - `other_score` 仅在组标记完整、判分行完整且其余 34 项均有正分时列出这 34 项的分项和。缺判分或缺项则留空。这是本地复核信息，不改变公开判分、测试计划、串口或盘内程序。依赖准备方式仍需技术组确认。
 
 ## LTP 保留作业原定期限
