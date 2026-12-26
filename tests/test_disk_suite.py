@@ -29,6 +29,32 @@ class DiskSuiteTests(unittest.TestCase):
             self.assertEqual(result.returncode, 7, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [str(script)])
 
+    def test_basic_fallback_propagates_list_status_only_when_not_executable(self):
+        setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
+        for libc in ("musl", "glibc"):
+            with self.subTest(libc=libc), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                script = root / "basic_testcode.sh"
+                script.write_text("echo outer\nexit 7\n")
+                listing = root / "basic/run-all.sh"
+                listing.parent.mkdir()
+                listing.write_text("echo inner\nexit 42\n")
+                # 将来宾绝对入口映射到临时目录，保留测试脚本和返回值判断。
+                local = setup.replace(f"/{libc}/basic_testcode.sh", str(script))
+                label = f"basic-{libc}"
+                args = ["/bin/sh", "-c", local, "/bin/sh", "sh", str(script), label]
+                listing.chmod(0o644)
+                result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    f"#### OS COMP TEST GROUP START {label} ####", "inner",
+                    f"#### OS COMP TEST GROUP END {label} ####",
+                ])
+                listing.chmod(0o755)
+                result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(result.stdout, "outer\n")
+
     def test_busybox_stat_printf_uses_real_values_and_propagates_errors(self):
         setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
         wrapper = setup.split("<<'STAT_APPLET' || exit 1\n", 1)[1].split("\nSTAT_APPLET\n", 1)[0]
@@ -168,44 +194,40 @@ class DiskSuiteTests(unittest.TestCase):
         case["shell_command"] = './busybox echo "$(date)" > test.txt'
         self.assertFalse(stand_alone("busybox", case, True, True))
 
-    def test_split_lmbench_install_preserves_existing_files_and_script_status(self):
-        setup = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
+    def test_group_launcher_leaves_helper_creation_to_the_original_script(self):
+        setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dest = root / "tmp"
             dest.mkdir()
-            prefix = root / "code"
-            setup = setup.replace("/tmp/", f"{dest}/").replace("/code/lmbench_src/bin/build", str(prefix))
+            # Exercise the /bin/sh path without touching host installation paths.
+            setup = setup.replace("/tmp/", f"{dest}/").replace("/code/", f"{root}/code/")
             tool = root / "lmbench_all"
-            tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n')
+            tool.write_text("#!/bin/sh\nexit 1\n")
             tool.chmod(0o755)
-            wrapper = f'{prefix}/lmbench_all hello "$@"\n'
-            (root / "hello").write_text(wrapper)
-            script = root / "launch"
-            script.write_text(f'exec {dest}/hello arg\n')
+            wrapper = b'/code/lmbench_src/bin/build/lmbench_all hello "$@"\n'
+            (root / "hello").write_bytes(wrapper)
+            script = root / "lmbench_testcode.sh"
+            script.write_text(
+                'if [ -e tmp/hello ]; then exit 39; fi\n'
+                'cp hello tmp || exit 1\n'
+                'exit 23\n'
+            )
+
             def launch():
                 return subprocess.run(
-                    ["/bin/sh", "-c", setup, "/bin/sh", "sh", str(script)],
+                    ["/bin/sh", "-c", setup, "/bin/sh", "sh", str(script), "lmbench-musl"],
                     cwd=root, capture_output=True, timeout=5,
                 )
 
             result = launch()
             self.assertEqual(result.returncode, 23, result.stderr)
-            self.assertEqual(result.stdout, b"hello\narg\n")
-            self.assertEqual((dest / "hello").read_text(), "#!/bin/sh\n" + wrapper)
-            self.assertEqual((root / "hello").read_text(), wrapper)
-            installed = prefix / "lmbench_all"
-            self.assertEqual(installed.resolve(), tool)
-            installed.unlink()
-            installed.write_bytes(b"installed")
-            (dest / "hello").write_text("#!/bin/sh\nexit 39\n")
+            self.assertEqual((dest / "hello").read_bytes(), wrapper)
+            (dest / "hello").write_bytes(b"existing")
             self.assertEqual(launch().returncode, 39)
-            self.assertEqual(installed.read_bytes(), b"installed")
-            (dest / "hello").unlink()
-            (root / "hello").write_bytes(Path("/bin/true").read_bytes())
-            (root / "hello").chmod(0o755)
-            self.assertEqual(launch().returncode, 0)
-            self.assertEqual((dest / "hello").read_bytes(), (root / "hello").read_bytes())
+            self.assertEqual((dest / "hello").read_bytes(), b"existing")
+            self.assertEqual((root / "hello").read_bytes(), wrapper)
+            self.assertFalse((root / "code").exists())
 
     def test_lmbench_runs_the_disk_script_after_guest_applet_setup(self):
         script = {"path": "/musl/lmbench_testcode.sh", "sha256": "ab" * 32, "bytes": 100}
@@ -218,10 +240,15 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertEqual(probe["cwd"], "/musl")
         self.assertEqual(probe["argv"], ["sh", script["path"]])
         launch = installed_busybox_argv(probe, prepare_tmp=True)
-        setup = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
-        self.assertEqual(launch, ["sh", "-c", setup, shell["path"], "sh", script["path"]])
+        self.assertEqual(launch[:2], ["sh", "-c"])
+        self.assertEqual(launch[3:], [shell["path"], "sh", script["path"]])
+        self.assertIn("mkdir -p /tmp", launch[2])
+        self.assertEqual(launch, installed_busybox_argv(dict(probe, name="other"), prepare_tmp=True))
         probe["launch_argv"] = launch
-        self.assertIn("lmbench_all", manifest([("probe-lmbench-musl", probe)]))
+        encoded = manifest([("probe-lmbench-musl", probe)])
+        self.assertIn(script["path"], encoded)
+        for path in ("lmbench_all", "/tmp/hello", "/code/lmbench_src"):
+            self.assertNotIn(path, encoded)
         for index in [2, 5]:
             bad = launch.copy()
             bad[index] += "\nexit 0"

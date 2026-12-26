@@ -21,7 +21,6 @@ from source_identity import source_identity
 from test_inventory import GROUPS, SAFE_PATH, json_write, score, verify_judge
 
 ROOT = Path(__file__).resolve().parents[1]
-LMBENCH_SETUP = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
 LA_RNG_ARGS = (
     "-object", "rng-random,id=entropy,filename=/dev/urandom",
     "-device", "virtio-rng-pci,rng=entropy,disable-legacy=on",
@@ -102,9 +101,6 @@ def stand_alone(group, case, explicit, builtin_redirections=False):
 def installed_busybox_argv(case, prepare_tmp=False, *, install_applets=True, link_interpreter=False):
     # The contest disk supplies its multi-call ELF outside of /bin. Build the
     # links in the guest's RAM overlay using the current libc's real BusyBox.
-    if (prepare_tmp and install_applets and case.get("script_probe")
-            and case["name"] == "lmbench_testcode.sh"):
-        return ["sh", "-c", LMBENCH_SETUP, case["path"], *case["argv"]]
     setup = ""
     if install_applets:
         # BusyBox may report individual link errors but still return success.
@@ -162,12 +158,8 @@ def manifest(cases):
         digest = bytes.fromhex(case["sha256"])
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
-        # Only the in-tree bootstrap needs newlines. Disk arguments must
-        # always go through rust_string, including paths passed to sh -c.
         argv = case.get("launch_argv", case["argv"])
-        bootstrap = case.get("script_probe") and argv[:3] == ["sh", "-c", LMBENCH_SETUP]
-        arguments = ", ".join(json.dumps(LMBENCH_SETUP) if bootstrap and i == 2
-                              else rust_string(arg) for i, arg in enumerate(argv))
+        arguments = ", ".join(rust_string(arg) for arg in argv)
         workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
         rv_timeout = case.get("rv_user_timeout_ms", 3000)
         if type(rv_timeout) is not int or not 0 < rv_timeout <= MAX_GUEST_TIMEOUT_MS:
@@ -646,7 +638,7 @@ def main():
                     if ((install_applets or link_interpreter)
                             and (group["group"] == "busybox" or case.get("script_probe"))):
                         case["launch_argv"] = installed_busybox_argv(
-                            case, prepare_tmp=group["group"] == "lmbench",
+                            case, prepare_tmp=bool(case.get("script_probe")),
                             install_applets=install_applets, link_interpreter=link_interpreter)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:

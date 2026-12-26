@@ -148,14 +148,11 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
         } else {
             format!("{}-{}", script.group, script.cwd.trim_start_matches('/'))
         };
+        // 所有测试组共用启动脚本。由盘内脚本决定何时创建、复制或执行辅助程序。
         let args = [
             "sh",
             "-c",
-            if script.group == "lmbench" {
-                include_str!("run-lmbench.sh")
-            } else {
-                SETUP
-            },
+            SETUP,
             shell,
             shell_applet,
             &script.path,
