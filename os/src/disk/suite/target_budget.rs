@@ -229,25 +229,6 @@ impl TargetBudget {
         }
     }
 
-    // A single task parked indefinitely cannot wake itself in an otherwise
-    // idle guest. The scheduler must exclude all finite sleeps and alarms.
-    pub(crate) fn unarmed_wait(&mut self, pid: usize, now: u64) {
-        if let Some(i) = self
-            .members
-            .iter()
-            .position(|m| m.root && m.pid == pid && !m.signalled)
-            && !self
-                .members
-                .iter()
-                .any(|m| m.job == self.members[i].job && !m.root)
-        {
-            let m = &mut self.members[i];
-            let grace = now.saturating_add(self.hz.saturating_mul(3));
-            m.deadline = m.deadline.min(grace);
-            m.hard_stop = m.hard_stop.min(grace);
-        }
-    }
-
     // 派生工作进程与根任务共用作业边界。检查根任务的状态和原截止时间，
     // 避免子进程每次创建都为已经到期或正在收尾的作业续期。
     fn limit_forks(&mut self, leader: usize, now: u64, signal_worker: bool) {
@@ -559,9 +540,11 @@ mod tests {
         b.exit(2);
         assert_eq!(b.next(), Some(1200));
         b.fork(1, 2, 730);
-        b.unarmed_wait(2, 735);
-        assert_eq!(b.take_expired(1035), Some(2));
-        assert_eq!(b.next(), Some(1200));
+        b.idle();
+        assert_eq!(b.take_expired(1035), None);
+        assert_eq!(b.take_expired(1200), Some(3));
+        assert_eq!(b.next(), Some(1930));
+        assert_eq!(b.take_expired(1930), Some(2));
     }
 
     #[test]
@@ -937,21 +920,37 @@ mod tests {
     }
 
     #[test]
-    fn idle_wait_grace_is_isolated_and_never_restarts() {
+    fn lone_waiter_keeps_the_job_deadline_after_its_last_child_exits() {
         let mut b = TargetBudget::new();
         b.start(1, 100, 12);
         b.fork(1, 2, 0);
         b.fork(2, 3, 3);
-        b.unarmed_wait(2, 5);
-        assert_eq!(b.next(), Some(1200));
         b.exit(3);
-        b.unarmed_wait(99, 7);
-        assert_eq!(b.next(), Some(1200));
-        b.unarmed_wait(2, 10);
-        b.unarmed_wait(2, 99);
+        // 根任务独自等待信号。空闲不代表死锁，也不能反复延长作业期限。
+        for now in [10, 310, 600, 1199] {
+            b.idle();
+            assert_eq!(b.next(), Some(1200));
+            assert_eq!(b.take_expired(now), None);
+        }
+        assert_eq!(b.take_expired(1200), Some(2));
+        assert_eq!(b.take_expired(1201), None);
+    }
+
+    #[test]
+    fn idle_keeps_earned_sleep_credit_until_the_waiter_exits() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.exec(2, 9, true);
+        b.idle();
         b.account_idle(2, 100, 201);
-        assert_eq!(b.take_expired(309), None);
-        assert_eq!(b.take_expired(310), Some(2));
+        b.idle();
+        assert_eq!(b.next(), Some(1301));
+        assert_eq!(b.take_expired(1200), None);
+        // 外部唤醒使任务在原有补偿期内自行退出，不应再收到超时信号。
+        b.exit(2);
+        assert_eq!(b.next(), None);
+        assert_eq!(b.take_expired(1301), None);
     }
 
     #[test]

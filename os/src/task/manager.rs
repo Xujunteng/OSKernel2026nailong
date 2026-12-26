@@ -358,9 +358,8 @@ pub(super) fn timed_sleeper(deadline: usize) -> Option<(usize, bool)> {
         return None;
     }
     let inner = task.inner_exclusive_access();
-    (inner.task_status == TaskStatus::Sleeping
-        || (deadline == usize::MAX && matches!(inner.task_status, TaskStatus::WaitingForSignal(_))))
-    .then(|| (task.tgid(), inner.signals.catches_user_signal()))
+    (inner.task_status == TaskStatus::Sleeping)
+        .then(|| (task.tgid(), inner.signals.catches_user_signal()))
 }
 
 /// Finish a sole FIFO wait on its own stack instead of switching to

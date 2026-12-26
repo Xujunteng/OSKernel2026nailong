@@ -8,7 +8,7 @@
 
 我们用 Rust 为 RISC-V 64 和 LoongArch 64 构建两个独立内核。两端各自管理页表、陷入现场和计时器，共用 ELF 校验、文件系统和部分 Linux 接口逻辑。正式配置从比赛盘根目录、`/musl` 和 `/glibc` 发现 `*_testcode.sh`，依次运行各组脚本，记录退出或超时后关机。
 
-**12 月 25 日希冀最终有效成绩为 2764.7238 分。** 送测版本为赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f)。此后 GitLab `160d5658` 与 GitHub `643004ae` 仅更新了 README，内核源码与送测版本一致。
+**12 月 25 日希冀送测成绩为 2764.7238 分。** 送测版本为赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f)。当前代码已收窄 BASIC 兼容条件，并调整 lmbench 启动方式和 LTP 作业超时处理。上述成绩仅对应原送测版本。详见 [BASIC 入口说明](docs/basic-entry-audit.md)和[测例执行复核](docs/test-flow-review.md)。
 
 **12 月 25 日基础四组得分**
 

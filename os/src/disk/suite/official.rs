@@ -117,6 +117,8 @@ pub(crate) fn discover<R: ext4::ReadAt>(
 // Each script starts with its own RAM workspace. BusyBox applets supply /bin/sh
 // and other commands used by unmodified nested scripts on the contest disk.
 const SETUP: &str = include_str!("run-test-group.sh");
+// 整段脚本作为 sh -c 的单个参数，不能超出共享 ELF 装载器的单参数上限。
+const _: () = assert!(SETUP.len() <= 4095);
 
 pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outcome) -> bool {
     reportln!("[contest] discovered {} scripts", scripts.len());
@@ -148,14 +150,11 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
         } else {
             format!("{}-{}", script.group, script.cwd.trim_start_matches('/'))
         };
+        // 所有测试组共用启动脚本。由盘内脚本决定何时创建、复制或执行辅助程序。
         let args = [
             "sh",
             "-c",
-            if script.group == "lmbench" {
-                include_str!("run-lmbench.sh")
-            } else {
-                SETUP
-            },
+            SETUP,
             shell,
             shell_applet,
             &script.path,

@@ -1596,26 +1596,6 @@ impl<'a> Tasks<'a> {
             }
             #[cfg(feature = "ltp-target-timeout")]
             self.target_budget.idle();
-            #[cfg(feature = "ltp-target-timeout")]
-            if self.real_timers.is_empty()
-                && self.posix_deadline().is_none()
-                && sleep == Some(u64::MAX)
-            {
-                let waiting = self.used_slots().find(|&slot| {
-                    matches!(
-                        self.slots[slot].state,
-                        State::SignalSuspend { .. }
-                            | State::SignalWait {
-                                deadline: u64::MAX,
-                                ..
-                            }
-                    )
-                });
-                if let Some(slot) = waiting {
-                    self.target_budget
-                        .unarmed_wait(self.slots[slot].id.pid, now);
-                }
-            }
             let deadline = self.next_deadline(sleep)?.min(case_limit);
             // IDLE temporarily owns the same hardware timer.
             self.dispatch_timer.cancel();

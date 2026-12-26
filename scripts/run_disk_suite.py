@@ -21,7 +21,6 @@ from source_identity import source_identity
 from test_inventory import GROUPS, SAFE_PATH, json_write, score, verify_judge
 
 ROOT = Path(__file__).resolve().parents[1]
-LMBENCH_SETUP = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
 LA_RNG_ARGS = (
     "-object", "rng-random,id=entropy,filename=/dev/urandom",
     "-device", "virtio-rng-pci,rng=entropy,disable-legacy=on",
@@ -102,9 +101,6 @@ def stand_alone(group, case, explicit, builtin_redirections=False):
 def installed_busybox_argv(case, prepare_tmp=False, *, install_applets=True, link_interpreter=False):
     # The contest disk supplies its multi-call ELF outside of /bin. Build the
     # links in the guest's RAM overlay using the current libc's real BusyBox.
-    if (prepare_tmp and install_applets and case.get("script_probe")
-            and case["name"] == "lmbench_testcode.sh"):
-        return ["sh", "-c", LMBENCH_SETUP, case["path"], *case["argv"]]
     setup = ""
     if install_applets:
         # BusyBox may report individual link errors but still return success.
@@ -162,12 +158,8 @@ def manifest(cases):
         digest = bytes.fromhex(case["sha256"])
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
-        # Only the in-tree bootstrap needs newlines. Disk arguments must
-        # always go through rust_string, including paths passed to sh -c.
         argv = case.get("launch_argv", case["argv"])
-        bootstrap = case.get("script_probe") and argv[:3] == ["sh", "-c", LMBENCH_SETUP]
-        arguments = ", ".join(json.dumps(LMBENCH_SETUP) if bootstrap and i == 2
-                              else rust_string(arg) for i, arg in enumerate(argv))
+        arguments = ", ".join(rust_string(arg) for arg in argv)
         workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
         rv_timeout = case.get("rv_user_timeout_ms", 3000)
         if type(rv_timeout) is not int or not 0 < rv_timeout <= MAX_GUEST_TIMEOUT_MS:
@@ -268,6 +260,28 @@ def capture(command, env, log, timeout, case_timeout=None):
     return records, returncode, timeout_reason, time.monotonic() - start
 
 
+def script_frame(lines, name):
+    """返回唯一且顺序正确的盘内测试组正文区间，不含标记本身。"""
+    start = f"#### OS COMP TEST GROUP START {name} ####".encode()
+    end = f"#### OS COMP TEST GROUP END {name} ####".encode()
+    if lines.count(start) != 1 or lines.count(end) != 1:
+        return None
+    first, stop = lines.index(start) + 1, lines.index(end)
+    return slice(first, stop) if first <= stop else None
+
+
+def lmbench_error_kind(line):
+    # cp 的诊断可能点名源文件 hello 或目标 /tmp/hello。先认命令，避免
+    # 将 not found、Permission denied 等共用错误文本当成 shell 执行失败。
+    if re.match(rb"^\s*(?:\S*/)?cp:\s", line):
+        return "copy" if re.search(rb"(?<![\w.-])hello(?![\w.-])", line) else None
+    if (re.search(rb"/tmp/hello|lmbench_all|execve|/bin/sh", line, re.I)
+            and re.search(rb"not found|no such file|exec format|permission denied|can't execute|failed",
+                          line, re.I)):
+        return "process"
+    return None
+
+
 # 同一段串口记录有两种用途。外层标记决定诊断用例的状态和耗时，
 # 组内原始输出交给判分器。进程正常退出本身不能证明组内每一项都通过。
 def observe(cases, records, out, qemu_timed_out, total):
@@ -301,16 +315,22 @@ def observe(cases, records, out, qemu_timed_out, total):
                 case.update(owner=missing["owner"], required_interface=missing["interface"])
                 if case["first_failure"] is None:
                     case["first_failure"] = f'ENOSYS {missing["id"]} ({missing["interface"]})'
+        diagnostics = stream
+        lmbench = case.get("script_probe") and group.startswith("probe-lmbench-")
+        if lmbench:
+            frame = script_frame(stream, group.removeprefix("probe-"))
+            diagnostics = stream[frame] if frame is not None else []
         if case.get("script_probe") and status in {"exit_ok", "exit_failure"}:
-            diagnostic = next((line.decode(errors="replace") for line in stream
+            diagnostic = next((line.decode(errors="replace") for line in diagnostics
                                if b": Exec format error" in line or b": not found" in line
-                               or b": can't execute " in line or b": can't open " in line), None)
+                               or b": can't execute " in line or b": can't open " in line
+                               or (lmbench and lmbench_error_kind(line))), None)
             if diagnostic:
                 case["first_failure"] = diagnostic
                 if "Exec format error" in diagnostic:
                     case.update(owner="B", required_interface="guest execve and ELF or shebang loader")
         if status == "exit_failure":
-            diagnostic = next((line.decode(errors="replace") for line in stream
+            diagnostic = next((line.decode(errors="replace") for line in diagnostics
                                if any(marker in line for marker in (
                                    b": can't open ", b": can't create ", b": Function not implemented",
                                    b"not enough memory", b"cannot create state"))), None)
@@ -407,6 +427,46 @@ def observe(cases, records, out, qemu_timed_out, total):
     return groups, completed
 
 
+def lmbench_execution(lines, rows, *, complete=True, line_offset=0):
+    """只接收测试组正文。错误行号按原始 raw_output 计算，保留判分行。"""
+    # 历史脚本依次执行 fork、exec、shell。每个计时行在其命令结束后输出。
+    # 缺行、重复或乱序时无法确定错误归属，只记录原文及其在 raw_output 中的行号。
+    stages = {"exec": "execve", "shell": "/bin/sh -c"}
+    timing = re.compile(rb"Process fork\+(exit|execve|/bin/sh -c):\s+\d+(?:\.\d+)? microseconds")
+    bounds = [(i, match[1].decode()) for i, line in enumerate(lines, 1)
+              if (match := timing.fullmatch(line))]
+    windows = {}
+    if complete and [name for _, name in bounds] == ["exit", *stages.values()]:
+        windows = {key: range(bounds[i][0] + 1, bounds[i + 1][0]) for i, key in enumerate(stages)}
+
+    errors = []
+    for i, line in enumerate(lines, 1):
+        kind = lmbench_error_kind(line)
+        if kind is None:
+            continue
+        stage = next((key for key, window in windows.items() if i in window), None)
+        # cp 在 exec 计时之后、shell 计时之前运行。时序矛盾时保留原文，不猜测。
+        if kind == "copy":
+            stage = "copy" if stage == "shell" else None
+        errors.append({"line": line_offset + i, "stage": stage, "text": line.decode(errors="replace")})
+
+    # 即使组退出 0、计时为正，仍无证据证明每次 exec 和子进程退出均成功。
+    result = {"errors": errors, "other_score": None}
+    copies = sum(error["stage"] == "copy" for error in errors)
+    result["copy"] = {"status": "failed" if copies else "unverified", "error_count": copies}
+    scores = {row["name"]: row["score"] for row in rows or []}
+    for key, suffix in stages.items():
+        count = sum(error["stage"] == key for error in errors)
+        result[key] = {"status": "failed" if count else "unverified", "error_count": count,
+                       "raw_score": scores.pop(f"lmbench Process fork+{suffix}:(microseconds)", None)}
+    # 公开脚本会为缺失项填 0。只有其余 34 项都有读数时才单列可比较的分项和。
+    if (complete and len(rows or []) == 36 and len(scores) == 34
+            and all(result[key]["raw_score"] is not None for key in stages)
+            and all(math.isfinite(value) and value > 0 for value in scores.values())):
+        result["other_score"] = math.fsum(scores.values())
+    return result
+
+
 def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None,
         *, writable_fixture=False, la_entropy=False, rv_musl_lp64d=False,
         la_qemu_args=(), rv_qemu_args=()):
@@ -445,17 +505,20 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
         probes = [case for case in observed if case.get("script_probe")]
         for case in probes:
             content = Path(case["raw_output"]).read_bytes()
-            start = f"#### OS COMP TEST GROUP START {name} ####".encode()
-            end = f"#### OS COMP TEST GROUP END {name} ####".encode()
             lines = content.splitlines()
-            case["script_frame_complete"] = (lines.count(start) == lines.count(end) == 1
-                                             and lines.index(start) < lines.index(end))
-            if judge and case["script_frame_complete"]:
-                framed = b"\n".join(lines[lines.index(start) + 1:lines.index(end)]) + b"\n"
+            frame = script_frame(lines, name)
+            case["script_frame_complete"] = frame is not None
+            body = lines[frame] if frame is not None else []
+            if judge and frame is not None:
+                framed = b"\n".join(body) + b"\n"
                 try:
                     case["judge_result"] = score(judge, name, framed)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     case["judge_error"] = str(exc)
+            if group["group"] == "lmbench":
+                case["lmbench_execution"] = lmbench_execution(
+                    body, case.get("judge_result"), complete=frame is not None,
+                    line_offset=frame.start if frame is not None else 0)
         observed = [case for case in observed if not case.get("script_probe")]
         if probes and not observed:
             group["status"] = "script_attempted"
@@ -646,7 +709,7 @@ def main():
                     if ((install_applets or link_interpreter)
                             and (group["group"] == "busybox" or case.get("script_probe"))):
                         case["launch_argv"] = installed_busybox_argv(
-                            case, prepare_tmp=group["group"] == "lmbench",
+                            case, prepare_tmp=bool(case.get("script_probe")),
                             install_applets=install_applets, link_interpreter=link_interpreter)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
