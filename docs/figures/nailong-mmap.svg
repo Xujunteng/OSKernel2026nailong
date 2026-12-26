@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="216" viewBox="0 0 820 216" role="img" aria-labelledby="title desc">
+  <title id="title">RV64 文件映射耗时对比</title>
+  <desc id="desc">lat_mmap 三轮中位数。musl 从 955 降至 593 微秒，glibc 从 961 降至 590 微秒。</desc>
+  <rect width="820" height="216" fill="#fff"/>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="18" fill="#24292f">
+    <path d="M160 12V175 M295 12V175 M430 12V175 M565 12V175 M700 12V175" stroke="#d0d7de"/>
+    <g text-anchor="middle" fill="#57606a" font-size="16">
+      <text x="160" y="200">0</text>
+      <text x="295" y="200">250</text>
+      <text x="430" y="200">500</text>
+      <text x="565" y="200">750</text>
+      <text x="700" y="200">1000 μs</text>
+    </g>
+    <text x="18" y="58">musl</text>
+    <text x="18" y="142">glibc</text>
+    <g font-family="sans-serif" font-size="16" fill="#57606a" text-anchor="end">
+      <text x="146" y="40">优化前</text>
+      <text x="146" y="70">优化后</text>
+      <text x="146" y="124">优化前</text>
+      <text x="146" y="154">优化后</text>
+    </g>
+    <rect x="160" y="24" width="515.70" height="20" fill="#aab5c0"/>
+    <text x="688" y="40">955</text>
+    <rect x="160" y="54" width="320.22" height="20" fill="#3275ad"/>
+    <text x="492" y="70">593</text>
+    <rect x="160" y="108" width="518.94" height="20" fill="#aab5c0"/>
+    <text x="691" y="124">961</text>
+    <rect x="160" y="138" width="318.60" height="20" fill="#3275ad"/>
+    <text x="491" y="154">590</text>
+  </g>
+</svg>

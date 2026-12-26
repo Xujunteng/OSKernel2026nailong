@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="282" viewBox="0 0 820 282" role="img" aria-labelledby="title desc">
+  <title id="title">12 月 25 日六项性能得分</title>
+  <desc id="desc">每项为四种组合的合计得分，横轴从零开始，单位为分。</desc>
+  <rect width="820" height="282" fill="#fff"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#24292f" font-size="18">
+    <path d="M132 12V242" stroke="#d0d7de"/>
+    <text x="132" y="266" text-anchor="middle" fill="#57606a" font-size="16">0</text>
+    <path d="M232 12V242" stroke="#d0d7de"/>
+    <text x="232" y="266" text-anchor="middle" fill="#57606a" font-size="16">50</text>
+    <path d="M332 12V242" stroke="#d0d7de"/>
+    <text x="332" y="266" text-anchor="middle" fill="#57606a" font-size="16">100</text>
+    <path d="M432 12V242" stroke="#d0d7de"/>
+    <text x="432" y="266" text-anchor="middle" fill="#57606a" font-size="16">150</text>
+    <path d="M532 12V242" stroke="#d0d7de"/>
+    <text x="532" y="266" text-anchor="middle" fill="#57606a" font-size="16">200</text>
+    <path d="M632 12V242" stroke="#d0d7de"/>
+    <text x="632" y="266" text-anchor="middle" fill="#57606a" font-size="16">250</text>
+    <text x="117" y="36" text-anchor="end">lmbench</text>
+    <rect x="132" y="20" width="507.4632" height="20" fill="#3275ad"/>
+    <text x="651" y="36">253.7316</text>
+    <text x="117" y="75" text-anchor="end">IOzone</text>
+    <rect x="132" y="59" width="311.7834" height="20" fill="#3275ad"/>
+    <text x="456" y="75">155.8917</text>
+    <text x="117" y="114" text-anchor="end">libcbench</text>
+    <rect x="132" y="98" width="292.9110" height="20" fill="#3275ad"/>
+    <text x="437" y="114">146.4555</text>
+    <text x="117" y="153" text-anchor="end">iperf</text>
+    <rect x="132" y="137" width="89.0646" height="20" fill="#3275ad"/>
+    <text x="233" y="153">44.5323</text>
+    <text x="117" y="192" text-anchor="end">netperf</text>
+    <rect x="132" y="176" width="76.6366" height="20" fill="#3275ad"/>
+    <text x="221" y="192">38.3183</text>
+    <text x="117" y="231" text-anchor="end">cyclictest</text>
+    <rect x="132" y="215" width="63.5886" height="20" fill="#3275ad"/>
+    <text x="208" y="231">31.7943</text>
+  </g>
+</svg>
