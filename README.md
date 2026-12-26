@@ -52,6 +52,22 @@
 
 ¹ LTP 计入值由总分扣除基础和性能分推得。[团队核对记录](docs/b-user-evidence.md)列出明细原值、串口截断范围和时钟参数。12 月 25 日比 24 日增加 10.6100 分，增量来自六项性能。12 月 23 日与 24 日的历史对照中，两轮相差 123.0038 分。固定指令时钟 `shift=1` 后，历史盘上两版代码的六项性能分中位数相差约 9.13 分，不能把正式总分变化全部归因于代码。
 
+**12 月 25 日六项性能合计 670.7238 分**
+
+![六项性能合计 670.7238 分。lmbench 253.7316，IOzone 155.8917，libcbench 146.4555，iperf 44.5323，netperf 38.3183，cyclictest 31.7943。](docs/figures/nailong-performance.svg)
+
+每项汇总 RV64、LA64 在 glibc 和 musl 下的得分，分项与合计分别舍入。[查看四种组合的明细](docs/b-user-evidence.md)
+
+### 优化前后对比
+
+下表列出 12 月 25 日送测版本中两项优化的本地定向测试结果。
+
+| 架构 | 优化内容 | 测量指标 | 优化前 | 优化后 |
+| --- | --- | --- | ---: | ---: |
+| RV64 | [批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150) | musl `lat_mmap` 三轮中位数 | 955 μs | 593 μs |
+| RV64 | [批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150) | glibc `lat_mmap` 三轮中位数 | 961 μs | 590 μs |
+| LA64 | [复用对齐的预读窗口](https://github.com/Xujunteng/OSKernel2026nailong/pull/151) | 指定缺页场景每轮读请求数 | 381 次 | 368 次 |
+
 ### 本地回归与限制
 
 | 场景 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc |
