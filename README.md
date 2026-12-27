@@ -197,5 +197,9 @@ RV64 教学配置应能看到 `[boot] ready`、用户输出、父进程回收子
 
 - A 负责启动、页表、调度和构建。B 负责用户程序、Linux 接口与网络。C 负责磁盘、VFS 与文件系统。各模块的交叉验证见[团队分工](docs/design.md#sources)。
 - [scripts](scripts/) 保存构建与回归入口，[tests](tests/) 保存宿主测试及独立探针，[tools](tools/) 保存环境和来源清单。贡献前请查看[项目约定](docs/project-contract.md)和[协作说明](AGENTS.md)。
-- 仓库许可见 [LICENSE](LICENSE)。上游基线、运行库补丁和参考实现见 [THIRD_PARTY.md](THIRD_PARTY.md)，第三方包及各锁文件收录范围见[依赖索引](docs/dependencies.md)。
+- 上游基线、运行库补丁和参考实现见 [THIRD_PARTY.md](THIRD_PARTY.md)，第三方包及各锁文件收录范围见[依赖索引](docs/dependencies.md)。
 - GitHub 用于协作，赛事平台按实际提交版本核验。演示过程可对照[演示事件记录](docs/b-user-evidence.md)。
+
+## 开源许可
+
+本项目源代码采用 [GPL-3.0-only](LICENSE) 许可。除另有声明外，最后的奶龙队原创的项目文档、设计与分析报告及相关图表采用[CC BY-SA 4.0（知识共享署名—相同方式共享 4.0 国际许可协议）](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)授权。第三方代码、引用资料及其他非团队原创内容保留原有版权及许可声明。
