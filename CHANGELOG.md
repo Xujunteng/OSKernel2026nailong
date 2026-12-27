@@ -4,11 +4,9 @@
 
 **首次整理范围**　从初始提交到 [15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)，核对主线可达的 804 个提交、58 个第一父链节点及当时全部 153 个 PR。96 个 PR 被合并到各自目标分支，53 个关闭未合并，4 个仍开放。是否进入主线以提交历史为准，关闭的提案可能已有替代实现。[#152](https://github.com/Xujunteng/OSKernel2026nailong/pull/152)、[#153](https://github.com/Xujunteng/OSKernel2026nailong/pull/153)、[#154](https://github.com/Xujunteng/OSKernel2026nailong/pull/154)、[#155](https://github.com/Xujunteng/OSKernel2026nailong/pull/155) 未列为当时已交付功能。
 
-## 2026-12-25　希冀最终有效成绩与送测版本
+## 2026-12-27　希冀最终有效成绩与送测版本
 
-**希冀评测**　团队总分 **2764.7238 分**，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) 和赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)。基础四组 1094 分，六项性能 670.7238 分，按总分反推 LTP 计入约 1000 分。详见[分项记录](docs/b-user-evidence.md)。
-
-**版本核对**　当日后续版本 [643004ae](https://github.com/Xujunteng/OSKernel2026nailong/tree/643004ae54b5d9ae85a66288384863fd3e34a986) 与赛事 GitLab `160d5658` 仅更新 README，内核源码与送测版本一致。
+**希冀评测**　团队总分 **2767.6822 分**，对应 GitHub [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef) 和赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993)。基础四组 1094 分，六项性能 673.6822 分，按总分反推 LTP 计入约 1000 分。详见[分项记录](docs/b-user-evidence.md#score-20261227)。
 
 ## 2026-12-24　文档复核
 
@@ -20,9 +18,7 @@
 - 将平台、用户程序和存储分稿合为[一份设计报告](docs/design.md)，把 AI 使用与核验放在第七章。保留原始测试记录并增加[索引](docs/README.md)。
 - 重写[构建和复现入口](README.md)，补齐[依赖清单](docs/dependencies.md)、Rust 格式配置、裸指针约束与跨模块注释。本次没有新增平台成绩。
 
-## 2026-12-24　正式成绩、送测后的内存改动与报告汇合
-
-**希冀评测**　12 月 24 日平台记录为 **2754.1138**，对应前一天合入 #148 后的 `e295f004`。该轮基础四组 1094 分，六项性能 660.1138 分，按总分反推 LTP 计入 1000 分。较 12 月 23 日高 123.0038 分。两次运行的计时条件有差异，不能将总分差额当作代码优化收益。详见[复核记录](docs/b-user-evidence.md)和[交叉实验](docs/design.md#results)。
+## 2026-12-24　内存改动与报告汇合
 
 - LA64 在进程退出时缩小页表失效范围，批量复制固定的私有页。回收时按映射位图处理连续页，单块对齐读取复用预读窗口。盘尾和写后失效仍按设备边界检查。
 - RV64 分批分配 RAM 文件映射描述符，复用末级页表查询。批量分配失败时仍可逐页申请，每页独立持有引用。

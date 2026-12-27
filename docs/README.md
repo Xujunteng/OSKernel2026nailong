@@ -2,6 +2,8 @@
 
 [项目首页](../README.md) · [总报告（Word）](OSKernel2026-Design-and-Analysis.docx) · [在线阅读](design.md) · [变更日志](../CHANGELOG.md)
 
+[12 月 27 日希冀评测明细](b-user-evidence.md#score-20261227) · Accepted · **2767.6822 分** · 送测源码 `30fddd9d` · 赛事 GitLab `46de3f8b`
+
 查阅设计时从总报告进入。以下资料保留开发时的假设、失败样本和复跑参数。较早文档中的版本、成绩状态和路径仅适用于记录时点。当前构建命令见项目首页。
 
 | 想核对的问题 | 报告与证据 |

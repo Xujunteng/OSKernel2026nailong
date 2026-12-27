@@ -1,6 +1,6 @@
 # 12 月 26 日测例执行复核
 
-本次从 [GitHub c39f3814](https://github.com/Xujunteng/OSKernel2026nailong/tree/c39f38149954ce692bdd413d45277cd78a999795) 出发。12 月 25 日的 [GitLab 送测版本](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/tree/cc8148533923b457d0a1c8cb4d00a4f03c11d990) 与这次改动前的三个相关执行路径一致。这里记录本地验证，未重新送测。
+本次从 [GitHub c39f3814](https://github.com/Xujunteng/OSKernel2026nailong/tree/c39f38149954ce692bdd413d45277cd78a999795) 出发。12 月 27 日的[希冀最终送测成绩](b-user-evidence.md#score-20261227)为 **2767.6822 分**。
 
 ## BASIC 的入口差异
 
