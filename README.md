@@ -133,7 +133,7 @@ readelf -h kernel-rv kernel-la
 sha256sum kernel-rv kernel-la
 ```
 
-核对 `kernel-rv` 的 Machine 为 RISC-V，`kernel-la` 为 LoongArch。构建日志中两端均应启用 `official,ltp-job-groups`，LA64 还应包含 `la-nx-refill`。比赛盘启动参数、计时模式和串口判据见[附录 A](docs/design.md#reproduce)。若要对照 12 月 24 日的成绩，使用上方指定的送测提交。
+核对 `kernel-rv` 的 Machine 为 RISC-V，`kernel-la` 为 LoongArch。构建日志中两端均应启用 `official,ltp-job-groups`，LA64 还应包含 `la-nx-refill`。比赛盘启动参数、计时模式和串口判据见[附录 A](docs/design.md#reproduce)。复现 12 月 27 日的最终送测结果时，使用上方列出的送测源码 `30fddd9d`。
 
 > **开发验收会覆盖同名内核。** `make check`、`make smoke`、`make validate` 等会写入根目录。建议在另一份检出中执行。如果复用了工作目录，交付前重新生成正式内核并记录摘要。仅看文件名和 ELF 架构无法区分构建配置。
 
