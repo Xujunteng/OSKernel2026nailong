@@ -77,15 +77,7 @@
 
 每项汇总 RV64、LA64 在 glibc 和 musl 下的得分，分项与合计分别舍入。[查看四种组合的明细](docs/b-user-evidence.md)
 
-### 优化前后对比
-
-以下是两项优化的[本地定向测试](docs/design.md#results)，均已纳入 12 月 27 日送测版本。
-
-**RV64 文件映射耗时降低约 38%**。[批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150)后，musl 和 glibc 的 `lat_mmap` 耗时分别降低 37.9% 和 38.6%。图中为三轮中位数，单位为微秒，越短越好。
-
-![RV64 文件映射耗时对比。musl 从 955 μs 降至 593 μs，glibc 从 961 μs 降至 590 μs。](docs/figures/nailong-mmap.svg)
-
-**LA64 每轮少发 13 次读请求**。在指定缺页场景中，[复用对齐的 64 KiB 预读窗口](https://github.com/Xujunteng/OSKernel2026nailong/pull/151)后，每轮读请求从 381 次降至 368 次。
+针对双架构的性能瓶颈，团队分别优化了文件映射、页表复用及缺页预读机制，具体实现、性能对照与验证范围详见[设计报告第 6.5 节](docs/design.md#results)。
 
 ### 本地回归与限制
 
