@@ -4,7 +4,13 @@
 
 **首次整理范围**　从初始提交到 [15704f92](https://github.com/Xujunteng/OSKernel2026nailong/tree/15704f923ce576e9fd50e08e54451e6938ab7db4)，核对主线可达的 804 个提交、58 个第一父链节点及当时全部 153 个 PR。96 个 PR 被合并到各自目标分支，53 个关闭未合并，4 个仍开放。是否进入主线以提交历史为准，关闭的提案可能已有替代实现。[#152](https://github.com/Xujunteng/OSKernel2026nailong/pull/152)、[#153](https://github.com/Xujunteng/OSKernel2026nailong/pull/153)、[#154](https://github.com/Xujunteng/OSKernel2026nailong/pull/154)、[#155](https://github.com/Xujunteng/OSKernel2026nailong/pull/155) 未列为当时已交付功能。
 
-## 2026-12-25　希冀最终有效成绩与送测版本
+## 2026-12-27　希冀评测通过
+
+团队总分 **2767.6822 分**，对应 GitHub [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef) 和赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993)。基础四组 1094 分，六项性能 673.6822 分，LTP 明细合计 31,410，按总分反推计入约 1000 分。比 12 月 25 日提高 2.9585 分，详见[本轮明细](docs/b-user-evidence.md#score-20261227)。
+
+送测源码包含 [#165](https://github.com/Xujunteng/OSKernel2026nailong/pull/165)。该改动收窄 BASIC 兼容条件，改由盘内脚本准备 lmbench 依赖，并调整 LTP 作业超时处理。[本地验证](docs/test-flow-review.md)单独记录执行路径与计时限制。
+
+## 2026-12-25　希冀评测与送测版本
 
 **希冀评测**　团队总分 **2764.7238 分**，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) 和赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)。基础四组 1094 分，六项性能 670.7238 分，按总分反推 LTP 计入约 1000 分。详见[分项记录](docs/b-user-evidence.md)。
 

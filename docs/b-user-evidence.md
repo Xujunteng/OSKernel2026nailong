@@ -1,6 +1,6 @@
 # 成员 B 的双架构验证记录
 
-[总报告第四章](design.md#userspace)说明程序行为，[第六章](design.md#results)分析团队成绩。两章均收录在[同一份 Word 报告](OSKernel2026-Design-and-Analysis.docx)中。复核日期为 2026 年 12 月 24 日，时间均为北京时间。
+[总报告第四章](design.md#userspace)说明程序行为，[第六章](design.md#results)分析团队成绩。两章均收录在[同一份 Word 报告](OSKernel2026-Design-and-Analysis.docx)中。本地复核日期为 2026 年 12 月 24 日，正式成绩更新至 12 月 27 日，时间均为北京时间。
 
 ## 1　版本与证据
 
@@ -10,7 +10,8 @@
 | 12 月 24 日希冀评测 | [e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) | 第 148 号 PR 合入后的版本。团队总分 2754.1138。 |
 | 12 月 24 日主线复核 | [4e480d20](https://github.com/Xujunteng/OSKernel2026nailong/tree/4e480d203e455994ef8112fdb009ee239e063c4c) | 合入第 151 号 PR 后的主线。功能演示编号 `b50b6f7e`。 |
 | 12 月 24 日中文注释复核 | [1810fb05](https://github.com/Xujunteng/OSKernel2026nailong/tree/1810fb05fc39d659c704aa86986ed1e45cd9e7bb) | 仅在 14 个 Rust 文件的 18 处新增 19 行普通注释。功能演示编号 `f1f92137`。 |
-| 12 月 25 日希冀最终评测 | [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) | 对应赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，团队总分 2764.7238。 |
+| 12 月 25 日希冀评测 | [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) | 对应赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，团队总分 2764.7238。 |
+| 12 月 27 日希冀评测 | [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef) | 对应赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993)，团队总分 2767.6822。 |
 
 录像与两次复核使用同一份用户态演示程序，分别在 RV64 和 LA64 上建立只读的 16 MiB EXT4 演示盘。演示只覆盖动态 musl 和本机回环。录像、演示脚本与原始记录由团队另行保存。下文列出复核所需的关键输出，未将测试盘、内核或独立演示包放入仓库。
 
@@ -73,7 +74,32 @@
 
 ## 3　正式成绩与本地对照
 
-### 12 月 25 日最终有效成绩
+<a id="score-20261227"></a>
+
+### 12 月 27 日希冀评测（Accepted）
+
+北京时间 2026 年 12 月 27 日 03:03:34.731117 至 05:16:45.106384，希冀平台记录的团队总分为 **2767.6822201976347 分**。赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993) 同步自 GitHub [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef)，已包含 #165。团队确认本次送测使用该版本。时间和分数取自平台截图，截图未显示提交号。
+
+| 测试组 | LA glibc | RV glibc | LA musl | RV musl | 合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| basic | 102 | 102 | 102 | 102 | 408 |
+| busybox | 54 | 54 | 54 | 54 | 216 |
+| cyclictest | 7.9266 | 7.9611 | 7.9331 | 7.9607 | 31.7816 |
+| iozone | 39.0498 | 39.0870 | 38.8946 | 38.8600 | 155.8913 |
+| iperf | 11.1954 | 11.0752 | 11.1890 | 11.0730 | 44.5325 |
+| libcbench | 38.8558 | 38.4671 | 35.0593 | 34.0748 | 146.4570 |
+| libctest | — | — | 217 | 217 | 434 |
+| lmbench | 63.5828 | 64.5814 | 64.0011 | 64.5338 | 256.6991 |
+| LTP 明细原值 | 7881 | 7873 | 7840 | 7816 | 31410 |
+| lua | 9 | 9 | 9 | 9 | 36 |
+| netperf | 9.5387 | 9.6258 | 9.5307 | 9.6256 | 38.3208 |
+| 平台底行 | 8216.1491 | 8208.7975 | 8388.6078 | 8364.1279 | **2767.6822** |
+
+平台底行前四列含 LTP 原值，不能相加作为团队总分。基础四组合计 1094 分，六项性能合计 673.6822 分，从总分中扣除这两部分，推得 LTP 计入约 1000 分。各项与合计分别按原值四舍五入至四位小数。「—」表示平台未列出得分。
+
+与 12 月 25 日相比，RV glibc 的 LTP 原值从 7872 增至 7873，其余三列不变。按两轮未舍入总分计算，团队总分增加 2.9585 分。lmbench 从 253.7316 分变为 256.6991 分。[历史盘复核](test-flow-review.md)发现部分子项即使执行失败也可能输出耗时，本轮截图无法确认这些子项的执行状态。
+
+### 12 月 25 日历史成绩
 
 北京时间 2026 年 12 月 25 日 04:54:30 至 06:13:28，希冀平台记录的团队总分为 **2764.7237563950785 分**。评测开始时，赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990) 与 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) 的文件树一致，已包含 #149 至 #151。之后的 GitLab 160d5658 与 GitHub 643004ae 仅更新 README，内核源码保持不变。
 

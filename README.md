@@ -8,18 +8,18 @@
 
 我们用 Rust 为 RISC-V 64 和 LoongArch 64 构建两个独立内核。两端各自管理页表、陷入现场和计时器，共用 ELF 校验、文件系统和部分 Linux 接口逻辑。正式配置从比赛盘根目录、`/musl` 和 `/glibc` 发现 `*_testcode.sh`，依次运行各组脚本，记录退出或超时后关机。
 
-**12 月 25 日希冀送测成绩为 2764.7238 分。** 送测版本为赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990)，对应 GitHub [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f)。当前代码已收窄 BASIC 兼容条件，并调整 lmbench 启动方式和 LTP 作业超时处理。上述成绩仅对应原送测版本。详见 [BASIC 入口说明](docs/basic-entry-audit.md)和[测例执行复核](docs/test-flow-review.md)。
+**12 月 27 日希冀评测通过（Accepted），团队总分 2767.6822 分。** 送测版本为赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993)，对应 GitHub [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef)。详见[本轮分项成绩](docs/b-user-evidence.md#score-20261227)、[BASIC 入口说明](docs/basic-entry-audit.md)和[测例执行复核](docs/test-flow-review.md)。
 
-**12 月 25 日基础四组得分**
+**12 月 27 日基础四组得分**
 
-| 测试组 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc | 合计 |
+| 测试组 | LA64 glibc | RV64 glibc | LA64 musl | RV64 musl | 合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | basic | 102 | 102 | 102 | 102 | 408 |
 | busybox | 54 | 54 | 54 | 54 | 216 |
-| libctest | 217 | — | 217 | — | 434 |
+| libctest | — | — | 217 | 217 | 434 |
 | lua | 9 | 9 | 9 | 9 | 36 |
 
-四组共 **1094 分**。两种架构的 musl libctest 各得 217 分，表中「—」表示[平台明细](docs/b-user-evidence.md)未列出该项得分。
+四组共 **1094 分**。两种架构的 musl libctest 各得 217 分，表中「—」表示[平台明细](docs/b-user-evidence.md#score-20261227)未列出该项得分。
 
 ## 版本与验证范围
 
@@ -28,7 +28,8 @@
 | [8057545c](https://github.com/Xujunteng/OSKernel2026nailong/tree/8057545c0fd03976a8bea736114dab5a93b81887) | 历史盘与原录像 | 两端各执行 24 个脚本。独立演示使用不同的 16 MiB 盘，仅覆盖动态 musl 与回环网络。 |
 | [e295f004](https://github.com/Xujunteng/OSKernel2026nailong/tree/e295f0049c99185356e8bb6b9f0e39d308a24db8) | 12 月 24 日正式评测 | 团队核对的源码与赛事 GitLab `96f90188` 一致。平台启动参数为 `shift=1`。 |
 | [4e480d20](https://github.com/Xujunteng/OSKernel2026nailong/tree/4e480d203e455994ef8112fdb009ee239e063c4c) | 12 月 24 日送测后改动 | #149 至 #151 涉及页表、映射与预读。[定向复查](docs/design.md#storage-tests)与整机成绩分开记录。 |
-| [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) | 12 月 25 日最终评测 | 与赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990) 的文件树一致，包含 #149 至 #151。 |
+| [7744fd4b](https://github.com/Xujunteng/OSKernel2026nailong/tree/7744fd4bfb71aed305f0081cb13ce08a615d6a3f) | 12 月 25 日评测 | 与赛事 [GitLab cc814853](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/cc8148533923b457d0a1c8cb4d00a4f03c11d990) 的文件树一致，包含 #149 至 #151。 |
+| [30fddd9d](https://github.com/Xujunteng/OSKernel2026nailong/tree/30fddd9d41d9859a6ca35ba003b49f258d6d63ef) | 12 月 27 日正式评测 | 赛事 [GitLab 46de3f8b](https://gitlab.eduxiji.net/T2026104869913052/oskernel2026/-/commit/46de3f8b604d5855a6b55ac0eeba76f71c735993) 同步自该版本，已包含 #165 对 BASIC、lmbench 和 LTP 执行流程的调整。 |
 
 ## 阅读路线
 
@@ -71,19 +72,20 @@
 | --- | ---: | ---: | ---: | ---: |
 | 2026-12-23 | 1090 | 1000 | 541.1100 | 2631.1100 |
 | 2026-12-24 | 1094 | 1000 | 660.1138 | 2754.1138 |
-| 2026-12-25 | 1094 | 1000 | 670.7238 | **2764.7238** |
+| 2026-12-25 | 1094 | 1000 | 670.7238 | 2764.7238 |
+| 2026-12-27 | 1094 | 1000 | 673.6822 | **2767.6822** |
 
-¹ LTP 计入值由总分扣除基础和性能分推得。[团队核对记录](docs/b-user-evidence.md)列出明细原值、串口截断范围和时钟参数。12 月 25 日比 24 日增加 10.6100 分，增量来自六项性能。12 月 23 日与 24 日的历史对照中，两轮相差 123.0038 分。固定指令时钟 `shift=1` 后，历史盘上两版代码的六项性能分中位数相差约 9.13 分，不能把正式总分变化全部归因于代码。
+¹ LTP 计入值由总分扣除基础和性能分推得。12 月 27 日的 [LTP 明细原值](docs/b-user-evidence.md#score-20261227)合计 31,410，比 25 日多 1，计入值仍约为 1,000 分。按平台未舍入总分计算，本轮提高 2.9585 分。六项性能中 lmbench 变化最大，单次分差不能证明代码提速。历史对照见[第六章](docs/design.md#results)。
 
-**12 月 25 日六项性能合计 670.7238 分**
+**12 月 27 日六项性能合计 673.6822 分**
 
-![六项性能合计 670.7238 分。lmbench 253.7316，IOzone 155.8917，libcbench 146.4555，iperf 44.5323，netperf 38.3183，cyclictest 31.7943。](docs/figures/nailong-performance.svg)
+![六项性能合计 673.6822 分。lmbench 256.6991，IOzone 155.8913，libcbench 146.4570，iperf 44.5325，netperf 38.3208，cyclictest 31.7816。](docs/figures/nailong-performance.svg)
 
 每项汇总 RV64、LA64 在 glibc 和 musl 下的得分，分项与合计分别舍入。[查看四种组合的明细](docs/b-user-evidence.md)
 
 ### 优化前后对比
 
-以下是两项优化的[本地定向测试](docs/design.md#results)，均已纳入 12 月 25 日送测版本。
+以下是两项优化的[本地定向测试](docs/design.md#results)，均已纳入 12 月 27 日送测版本。
 
 **RV64 文件映射耗时降低约 38%**。[批量分配文件页描述符](https://github.com/Xujunteng/OSKernel2026nailong/pull/150)后，musl 和 glibc 的 `lat_mmap` 耗时分别降低 37.9% 和 38.6%。图中为三轮中位数，单位为微秒，越短越好。
 
